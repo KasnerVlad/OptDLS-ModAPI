@@ -67,6 +67,10 @@ namespace DLS.Simulation
             foreach(int size in new[]{0,1,5,63,64,65,127,128,129,4095,4096,4097,262143,262144,262145})
             {
                 using var tree=new Tree64(new Tree64Layout(size));
+                tree.MarkAll();
+                for(int i=0;i<size;i++)
+                    Check(tree.Take(tree.FirstChunk())==i,"Tree64 full "+size+" "+i);
+                Check(tree.Empty,"Tree64 dense tail");
                 for(int pass=1;pass<=2;pass++)
                 {
                     for(int i=size-1;i>=0;i-=pass) { tree.Mark(i); tree.Mark(i); }

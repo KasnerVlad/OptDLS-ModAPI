@@ -141,7 +141,7 @@ namespace DLS.Simulation
                 calendar=new Calendar(code.Length);
             }
             catch { Dispose(); throw; }
-            for(int i=0;i<code.Length;i++) current.Mark(i);
+            current.MarkAll();
         }
 
         // Primitive outputs cut feedback. Sorting only the zero-delay portion
@@ -177,7 +177,7 @@ namespace DLS.Simulation
 
         internal void Refresh()
         {
-            for(int i=0;i<code.Length;i++) current.Mark(i);
+            current.MarkAll();
         }
 
         int position;
@@ -192,21 +192,27 @@ namespace DLS.Simulation
             c.Exit=position++;
         }
 
-        internal void AfterOrderPass()
+        internal void AfterOrderPass(bool reordered)
         {
-            position=0;
-            Reindex(root);
-            (code,spare)=(spare,code);
+            if(reordered)
+            {
+                position=0;
+                Reindex(root);
+                (code,spare)=(spare,code);
+            }
             for(int i=0;i<code.Length;i++)
             {
                 var op=code[i];
-                op.Rank=i;
-                foreach(var p in op.Read) p.Consumer=i;
+                if(op.Rank!=i)
+                {
+                    op.Rank=i;
+                    foreach(var p in op.Read) p.Consumer=i;
+                }
                 foreach(var p in op.Write) p.Sent=false;
                 op.Region?.Invalidate();
                 op.Native?.Invalidate();
-                current.Mark(i);
             }
+            current.MarkAll();
             calendar.Clear();
         }
 

@@ -263,7 +263,7 @@ namespace DLS.Simulation
                     Thread.Sleep(1);
                     int slot=(int)(timer.Elapsed.TotalSeconds*60);
                     if(slot<=deadline) continue;
-                    lock(project.Boundary)
+                    using(project.EnterFrame())
                     {
                         if(project.Diagnostic!=null) throw new Exception(project.Diagnostic);
                         missed+=slot-deadline-1;
@@ -273,7 +273,6 @@ namespace DLS.Simulation
                         dev.UpdateStateFromSim(dev.SimChip,false);
                         if(slot/60!=deadline/60) log.WriteLine($"{timer.Elapsed.TotalSeconds:F6},{Simulator.simulationFrame},{project.Lag:F6},{frames},{missed}");
                         deadline=slot;
-                        Monitor.PulseAll(project.Boundary);
                     }
                 }
             }

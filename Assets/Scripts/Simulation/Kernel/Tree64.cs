@@ -70,6 +70,20 @@ namespace DLS.Kernel
             MarkLevels(rank);
         }
 
+        // A dense refresh has a known membership at every level. Avoid
+        // propagating thousands of individual marks through identical parents.
+        public void MarkAll()
+        {
+            if (Layout.Count==0) return;
+            if (single) { leafWord=Layout.Tails[0]; return; }
+            for(int level=0;level<Layout.Offsets.Length;level++)
+            {
+                int start=Layout.Offsets[level], last=start+Layout.Lengths[level]-1;
+                for(int i=start;i<last;i++) words[i]=ulong.MaxValue;
+                words[last]=Layout.Tails[level];
+            }
+        }
+
         void MarkLevels(int rank)
         {
             int[] offsets = Layout.Offsets;

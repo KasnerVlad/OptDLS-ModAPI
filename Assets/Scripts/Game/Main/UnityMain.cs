@@ -69,6 +69,13 @@ namespace DLS.Game
 			AudioState audioState = new();
 			audioUnity.audioState = audioState;
 
+#if SIM_TEST
+			if (FrameProbe.Enabled)
+			{
+				FrameProbe.Open(audioState);
+				return;
+			}
+#endif
 			Main.Init(audioState);
 
 
@@ -85,6 +92,9 @@ namespace DLS.Game
 
 			if (songTestMode) SongTest();
 			else Main.Update();
+#if SIM_TEST
+			if (FrameProbe.Enabled) FrameProbe.Record();
+#endif
 		}
 
 		void SongTest()

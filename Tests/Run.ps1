@@ -1,9 +1,18 @@
 param(
     [string]$Unity = 'D:\Unity\Versions\6000.3.22f1\Editor\Unity.exe',
-    [switch]$Quick
+    [switch]$Quick,
+    [string]$FrameProject
 )
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot
+if ($FrameProject) {
+    $FrameProject = (Resolve-Path -LiteralPath $FrameProject).Path
+    foreach ($item in 'ProjectDescription.json','Chips\32-bit ALU&Reg.json') {
+        if (!(Test-Path -LiteralPath (Join-Path $FrameProject $item) -PathType Leaf)) {
+            throw "Missing $item in $FrameProject"
+        }
+    }
+}
 $output = Join-Path $PSScriptRoot (Get-Date -Format 'yyyyMMdd-HHmmss')
 New-Item -Path $output -ItemType Directory | Out-Null
 if (!$Quick) {
@@ -16,6 +25,15 @@ function Invoke-SimulationProcess([string]$program, [string]$arguments) {
     if ($process.ExitCode -ne 0) { throw "$program exited with $($process.ExitCode). See $output" }
 }
 Invoke-SimulationProcess $Unity "-batchmode -quit -projectPath `"$project`" -executeMethod SimulationBuild.Build -logFile `"$output\build.log`""
+if ($FrameProject) {
+    $graphics = '-screen-fullscreen 0 -screen-width 1280 -screen-height 720 -force-d3d11'
+    Invoke-SimulationProcess (Join-Path $project 'Builds\Simulation\Sim.exe') "$graphics -frameTest `"$output`" `"$FrameProject`" -logFile `"$output\player.log`""
+    if (!(Select-String -Path "$output\player.log" -SimpleMatch 'FRAME_TEST_OK' -Quiet)) { throw "Incomplete frame test in $output" }
+    python "$PSScriptRoot\frame_report.py" $output
+    if ($LASTEXITCODE -ne 0) { throw 'Frame verification failed' }
+    Write-Output $output
+    return
+}
 $flags = if ($Quick) { '-checksOnly' } else { '-allStages -synthetic -realTime -audit' }
 Invoke-SimulationProcess (Join-Path $project 'Builds\Simulation\Sim.exe') "-batchmode -nographics -simTests `"$output`" $flags -logFile `"$output\player.log`""
 if (!(Select-String -Path "$output\player.log" -SimpleMatch 'SIM_TEST_OK' -Quiet)) { throw "Incomplete tests in $output" }

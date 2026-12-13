@@ -20,13 +20,15 @@ namespace DLS.Simulation
 		static ulong Bit(char key) => key is >= 'A' and <= 'Z' ? 1UL << (key-'A') :
 			key is >= '0' and <= '9' ? 1UL << (26+key-'0') : 0;
 
-		public static void RefreshInputState()
+		public static void RefreshInputState() => Keys = ReadKeys();
+
+		internal static ulong ReadKeys()
 		{
 			ulong held = 0;
 			if (InputHelper.AnyKeyOrMouseHeldThisFrame && !InputHelper.CtrlIsHeld && !InputHelper.ShiftIsHeld && !InputHelper.AltIsHeld)
 				foreach (KeyCode key in ValidInputKeys)
 					if (InputHelper.IsKeyHeld(key)) held |= Bit(char.ToUpperInvariant((char)key));
-			Keys = held;
+			return held;
 		}
 
 		public static bool KeyIsHeld(char key) => (Keys & Bit(key)) != 0;

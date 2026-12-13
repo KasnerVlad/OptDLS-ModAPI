@@ -10,7 +10,11 @@ namespace DLS.SaveSystem
 		public const string ProjectFileName = "ProjectDescription.json";
 		public static readonly string dataPath_Build = Application.persistentDataPath;
 		static readonly string dataPath_Editor = Path.Combine(Directory.GetParent(Application.dataPath).FullName, "TestData");
-		public static readonly string AllData = Application.isEditor && !UseBuildPathInEditor ? dataPath_Editor : dataPath_Build;
+		public static readonly string AllData =
+#if SIM_TEST
+			Simulation.FrameProbe.Enabled ? Simulation.FrameProbe.DataPath :
+#endif
+			Application.isEditor && !UseBuildPathInEditor ? dataPath_Editor : dataPath_Build;
 
 		// Path to save folder for all projects
 		public static readonly string ProjectsPath = Path.Combine(AllData, "Projects");

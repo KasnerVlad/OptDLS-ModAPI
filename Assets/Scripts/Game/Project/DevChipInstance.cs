@@ -471,10 +471,11 @@ namespace DLS.Game
 			catch (Exception e)
 			{
 				// Updating from sim thread so it's possible for some stuff to be out of sync if player is actively editing -- just ignore
-				if (Application.isEditor)
-				{
-					Debug.Log("Ignoring exception when updating display from sim state: " + e.Message + "\nStack Trace: " + e.StackTrace);
-				}
+#if UNITY_EDITOR
+				Debug.LogWarning("Display update failed: " + e);
+#else
+				_ = e;
+#endif
 			}
 		}
 

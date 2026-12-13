@@ -1,0 +1,107 @@
+#if SIM_TEST
+using System;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using DLS.Description;
+using DLS.Game;
+using DLS.SaveSystem;
+using UnityEngine;
+using Debug = UnityEngine.Debug;
+
+namespace DLS.Simulation
+{
+    // Runs the actual Unity scene and both UI sections. Only a disposable
+    // project copy is used for preferences, cached programs and save files.
+    internal static class FrameProbe
+    {
+        static readonly string[] Args=Environment.GetCommandLineArgs();
+        static readonly int Index=Array.IndexOf(Args,"-frameTest");
+        internal static bool Enabled => Index>=0;
+        static string Folder => Path.GetFullPath(Args[Index+1]);
+        internal static string DataPath => Path.Combine(Folder,"scratch");
+        static readonly string[] Names={"Paused","RealTime1000","RealTime20000","Unlimited"};
+        static StreamWriter csv;
+        static long waitStart,waiting,previous,phaseStart,stamp,tick;
+        static int phase,inputIndex;
+        static long published;
+        static uint firstPin;
+        static bool finished;
+
+        public static void Open(AudioState audio)
+        {
+            CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
+            Application.runInBackground=true;
+            Application.targetFrameRate=120;
+            string source=Args[Index+2];
+            const string name="32-bit Computer";
+            const string chip="32-bit ALU&Reg";
+            Directory.CreateDirectory(SavePaths.GetChipsPath(name));
+            foreach(string path in Directory.GetFiles(Path.Combine(source,"Chips"),"*.json"))
+                File.Copy(path,Path.Combine(SavePaths.GetChipsPath(name),Path.GetFileName(path)),true);
+            File.Copy(Path.Combine(source,SavePaths.ProjectFileName),SavePaths.GetProjectDescriptionPath(name),true);
+            var settings=Loader.LoadProjectDescription(name);
+            settings.Prefs_SimPaused=true;
+            settings.Pace=SimulationPace.RealTime;
+            settings.Prefs_SimTargetStepsPerSecond=1000;
+            Saver.SaveProjectDescription(settings);
+            Main.audioState=audio;
+            Main.SaveAndApplyAppSettings(new AppSettings{ResolutionX=1280,ResolutionY=720,fullscreenMode=FullScreenMode.Windowed});
+            Main.CreateOrLoadProject(name,chip);
+            if(Main.ActiveProject.ViewedChip.ChipName!=chip) throw new InvalidDataException(chip);
+            File.WriteAllText(Path.Combine(Folder,"device.txt"),$"{Application.unityVersion} {SystemInfo.processorType} {SystemInfo.graphicsDeviceName} {SystemInfo.graphicsDeviceType} {settings.Propagation} pack={settings.ExperimentalPack64} seed={settings.DeterministicSeed} clock={settings.Prefs_SimStepsPerClockTick}");
+            csv=new StreamWriter(Path.Combine(Folder,"frames.csv"));
+            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin");
+            phaseStart=previous=Stopwatch.GetTimestamp();
+            Debug.Log("FRAME_TEST_READY");
+        }
+
+        public static void StartWait() => waitStart=Stopwatch.GetTimestamp();
+        public static void EndWait() => waiting+=Stopwatch.GetTimestamp()-waitStart;
+
+        // Called inside the same command boundary as ordinary UI actions.
+        public static void Drive(Project project)
+        {
+            if(finished) return;
+            stamp=Stopwatch.GetTimestamp();
+            tick=project.CompletedTick;
+            published=project.ViewedChip.PublishedTick;
+            var inputs=project.ViewedChip.GetInputPins();
+            firstPin=inputs.Length==0 ? 0 : inputs[0].Pin.State;
+            if(published>tick) throw new InvalidOperationException("Partial publication");
+            int next=(int)((stamp-phaseStart)*8/Stopwatch.Frequency);
+            if(phase>0 && next!=inputIndex)
+            {
+                var pins=project.ViewedChip.GetInputPins();
+                if(pins.Length>0) pins[0].Pin.PlayerInputState^=1;
+                inputIndex=next;
+            }
+            if((stamp-phaseStart)<(phase==0 ? 4 : 10)*Stopwatch.Frequency) return;
+            project.description.Prefs_SimPaused=phase==3;
+            project.description.Pace=phase==2 ? SimulationPace.Unlimited : SimulationPace.RealTime;
+            project.description.Prefs_SimTargetStepsPerSecond=phase==0 ? 1000 : 20000;
+        }
+
+        public static void Record()
+        {
+            if(finished) return;
+            double elapsed=(stamp-phaseStart)/(double)Stopwatch.Frequency;
+            double ms=1000d/Stopwatch.Frequency;
+            csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin}");
+            previous=stamp;
+            waiting=0;
+            if(elapsed<(phase==0 ? 4 : 10)) return;
+            csv.Flush();
+            Debug.Log($"FRAME_TEST {Names[phase]} {Screen.width}x{Screen.height} frame={Time.frameCount} tick={tick}");
+            phaseStart=stamp;
+            inputIndex=0;
+            if(++phase<Names.Length) return;
+            finished=true;
+            csv.Dispose();
+            Main.ActiveProject.NotifyExit();
+            Debug.Log("FRAME_TEST_OK");
+            Application.Quit();
+        }
+    }
+}
+#endif

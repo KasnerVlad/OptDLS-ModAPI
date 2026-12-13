@@ -60,6 +60,12 @@ namespace DLS.Simulation
 
 		public static int RunBatch(SimChip root, DevPinInstance[] inputs, SimAudio audio, int count)
 		{
+			int noWaiters = 0;
+			return RunBatch(root, inputs, audio, count, ref noWaiters);
+		}
+
+		internal static int RunBatch(SimChip root, DevPinInstance[] inputs, SimAudio audio, int count, ref int synchronousRequests)
+		{
 			long start = Stopwatch.GetTimestamp();
 			int done = 0;
 			while (done < count && done < 256)
@@ -71,7 +77,10 @@ namespace DLS.Simulation
 				}
 				RunSimulationStep(root, inputs, audio);
 				done++;
-				if (Stopwatch.GetTimestamp()-start >= Stopwatch.Frequency/500) break;
+				// Yield only at a completed logical tick. The caller debits
+				// exactly 'done', including in deterministic mode.
+				if (System.Threading.Volatile.Read(ref synchronousRequests) != 0 ||
+					Stopwatch.GetTimestamp()-start >= Stopwatch.Frequency/500) break;
 			}
 			return done;
 		}
@@ -98,6 +107,21 @@ namespace DLS.Simulation
 		// Modifications to the sim are made from the main thread, but only applied on the sim thread to avoid conflicts
 		static readonly ConcurrentQueue<SimModifyCommand> modificationQueue = new();
 
+		// The UI owns DevPinInstance. Latch player inputs once while it is
+		// excluded, then run only on simulation-owned data for the batch.
+		internal static void LatchInputs(SimChip rootSimChip, DevPinInstance[] inputPins)
+		{
+			if (external != inputPins)
+			{
+				external = inputPins;
+				mapped = inputPins.Length == 0 ? Array.Empty<SimPin>() : new SimPin[inputPins.Length];
+				for (int i = 0; i < mapped.Length; i++)
+					mapped[i] = rootSimChip.GetSimPinFromAddress(inputPins[i].Pin.Address);
+			}
+			for (int i = 0; i < mapped.Length; i++)
+				mapped[i].State = inputPins[i].Pin.PlayerInputState;
+		}
+
 		public static void RunSimulationStep(SimChip rootSimChip, DevPinInstance[] inputPins, SimAudio audioState)
 		{
 			if (simulationFrame==long.MaxValue) throw new InvalidOperationException("64-bit tick limit");
@@ -111,25 +135,15 @@ namespace DLS.Simulation
 			canDynamicReorderThisFrame = simulationFrame % 100 == 0;
 			simulationFrame++; //
 
-			if (external != inputPins)
-			{
-				external=inputPins;
-				mapped=inputPins.Length==0 ? Array.Empty<SimPin>() : new SimPin[inputPins.Length];
-				for(int i=0;i<mapped.Length;i++) mapped[i]=rootSimChip.GetSimPinFromAddress(inputPins[i].Pin.Address);
-			}
-			for(int i=0;i<mapped.Length;i++)
-			{
-				var pin=inputPins[i].Pin;
-				mapped[i].State=pin.PlayerInputState;
-			}
+			if (inputPins != null) LatchInputs(rootSimChip, inputPins);
 
 			if (ForceFull) Plan?.Refresh();
 			if (reference != null) reference.Tick();
 			else if (Model == PropagationModel.Snapshot) Plan.Tick();
 			else if (DenseReference || needsOrderPass || canDynamicReorderThisFrame && rootSimChip.Template?.Pure != true)
 			{
-				StepOrdered(rootSimChip,needsOrderPass);
-				if (Plan != null) Plan.AfterOrderPass();
+				bool reordered = StepOrdered(rootSimChip,needsOrderPass);
+				Plan?.AfterOrderPass(reordered);
 			}
 			else Plan.Tick();
 			needsOrderPass=false;
@@ -157,8 +171,9 @@ namespace DLS.Simulation
 
 		// The stack keeps chip boundaries and partial readiness exactly as in the
 		// original depth-first traversal, including the reversed local order.
-		static void StepOrdered(SimChip root,bool reorder)
+		static bool StepOrdered(SimChip root,bool reorder)
 		{
+			bool changed = false;
 			int top=0;
 			stack[0]=root;
 			remaining[0]=root.SubChips.Length;
@@ -178,7 +193,11 @@ namespace DLS.Simulation
 				if (reorder) pick=ChooseNextSubChip(children,i+1);
 				else if (canDynamicReorderThisFrame && i>0 && !children[i].Sim_IsReady() && RandomBool() &&
 					!ChipTypeHelper.IsBusOriginType(children[i-1].ChipType)) pick=i-1;
-				if (pick!=i) (children[pick],children[i])=(children[i],children[pick]);
+				if (pick!=i)
+				{
+					changed = true;
+					(children[pick],children[i])=(children[i],children[pick]);
+				}
 				var next=children[i];
 				if (next.IsBuiltin)
 				{
@@ -192,6 +211,7 @@ namespace DLS.Simulation
 					remaining[top]=next.SubChips.Length;
 				}
 			}
+			return changed;
 		}
 
 		static int ChooseNextSubChip(SimChip[] subChips, int num)

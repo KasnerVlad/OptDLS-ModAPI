@@ -119,10 +119,14 @@ namespace DLS.Simulation
                     else for(int pin=0;pin<visible.Length;pin++)
                         if(i<offsets[pin]-1) Schedule(now,i,pin,table.startupEvents[i][pin]);
                 }
-                // Source addresses of a single-driver pure network never change.
-                for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
-                fallback.Run();
-                for(int i=0;i<visible.Length;i++) chip.OutputPins[i].State=visible[i];
+                // SimpleDLS has already assigned the immutable single-driver
+                // source addresses during the ordered pass. Snapshot starts cold.
+                if(Snapshot)
+                {
+                    for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
+                    fallback.Run();
+                    for(int i=0;i<visible.Length;i++) chip.OutputPins[i].State=visible[i];
+                }
             }
             else for(int i=0;i<live.Length;i++) changed |= history[cursor][i]!=chip.InputPins[i].State;
             if(changed)

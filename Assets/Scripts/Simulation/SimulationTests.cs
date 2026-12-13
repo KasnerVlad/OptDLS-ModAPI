@@ -28,6 +28,7 @@ namespace DLS.Simulation
         [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.BeforeSceneLoad)]
         static void Player()
         {
+            if (FrameProbe.Enabled) return;
             try { Run(); Application.Quit(0); }
             catch (Exception e) { Debug.LogException(e); Application.Quit(1); }
         }

@@ -135,7 +135,7 @@ namespace DLS.Graphics
 				AddSpacing();
 				MenuHelper.DrawText($"{project.TickMicros:F2} us/tick    Lag {project.Lag:F3} s", labelPosCurr, Anchor.TopLeft, labelCol);
 				AddSpacing();
-				MenuHelper.DrawText($"Tick {Simulation.Simulator.simulationFrame}    Pending {project.PendingSteps}", labelPosCurr, Anchor.TopLeft, labelCol);
+				MenuHelper.DrawText($"Tick {project.CompletedTick}    Pending {project.PendingSteps}", labelPosCurr, Anchor.TopLeft, labelCol);
 				AddSpacing();
 				if (reset) MenuHelper.DrawText("Confirm to clear memory and pause at tick 0", labelPosCurr, Anchor.TopLeft, Color.yellow);
 				bool run = !reset && pace == SimulationPace.Deterministic && UI.Button("Apply and run N steps", theme.ButtonTheme, labelPosCurr, entrySize, true, false, false, Anchor.TopLeft);

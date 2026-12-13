@@ -81,14 +81,14 @@ namespace DLS.Simulation
                 project.StartSimulation();
                 void Command(Action act)
                 {
-                    lock(project.Boundary) { act(); Monitor.PulseAll(project.Boundary); }
+                    using(project.EnterFrame()) act();
                 }
                 void Until(long target)
                 {
                     var timer=Stopwatch.StartNew();
                     while(true)
                     {
-                        lock(project.Boundary)
+                        using(project.EnterFrame())
                         {
                             if(project.Diagnostic!=null) throw new Exception(project.Diagnostic);
                             if(Simulator.simulationFrame>=target) return;

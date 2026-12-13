@@ -4,6 +4,7 @@ using System.IO;
 using System.Linq;
 using DLS.Description;
 using DLS.Graphics;
+using DLS.Simulation;
 using DLS.SaveSystem;
 using UnityEngine;
 
@@ -38,15 +39,24 @@ namespace DLS.Game
 				return;
 			}
 			CameraController.Update();
-			lock (project.Boundary) project.Update();
-			InteractionState.ClearFrame();
-			// The world reads only the pins and display buffers published above.
-			WorldDrawer.DrawWorld(project);
-			lock (project.Boundary)
+#if SIM_TEST
+			FrameProbe.StartWait();
+#endif
+			// Rendering only uses the last complete publication. The simulation
+			// can continue a long tick while the UI handles input and draws it.
+			using (project.EnterFrame(render: true))
 			{
+#if SIM_TEST
+				FrameProbe.EndWait();
+#endif
+				project.Update();
+				InteractionState.ClearFrame();
+				WorldDrawer.DrawWorld(project);
 				UIDrawer.Draw();
 				HandleGlobalInput();
-				System.Threading.Monitor.PulseAll(project.Boundary);
+#if SIM_TEST
+				if (FrameProbe.Enabled) FrameProbe.Drive(project);
+#endif
 			}
 			project.JoinIfStopped();
 		}

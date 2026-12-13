@@ -54,7 +54,54 @@ namespace DLS.Game
 		public AudioState audioState;
 
 		// ---- Simulation settings and state ----
+		// Mono's Monitor is not FIFO. Announce the UI request before entering
+		// so a continuously busy worker cannot repeatedly reacquire the gate.
 		internal readonly object Boundary = new();
+		int waitingForFrame;
+		int synchronousRequests;
+		bool runningBatch;
+		bool publicationRequested;
+		ulong pendingKeys;
+		public long CompletedTick { get; private set; }
+
+		// Called with Boundary held. Only actions that inspect or replace the
+		// live graph need to wait. Ordinary drawing uses the presentation copy.
+		void Synchronize()
+		{
+			if (!runningBatch) return;
+			Interlocked.Increment(ref synchronousRequests);
+			try
+			{
+				while (runningBatch) Monitor.Wait(Boundary);
+			}
+			finally { Interlocked.Decrement(ref synchronousRequests); }
+		}
+
+		internal readonly struct FrameAccess : IDisposable
+		{
+			readonly object gate;
+
+			internal FrameAccess(Project owner)
+			{
+				gate = owner.Boundary;
+				Interlocked.Increment(ref owner.waitingForFrame);
+				try { Monitor.Enter(gate); }
+				finally { Interlocked.Decrement(ref owner.waitingForFrame); }
+			}
+
+			public void Dispose()
+			{
+				Monitor.PulseAll(gate);
+				Monitor.Exit(gate);
+			}
+		}
+
+		internal FrameAccess EnterFrame(bool render = false)
+		{
+			var access = new FrameAccess(this);
+			if (!render) Synchronize();
+			return access;
+		}
 		Thread simThread;
 		TickBudget budget = new();
 		readonly TickStats stats = new();
@@ -73,6 +120,7 @@ namespace DLS.Game
 
 		public void RequestSteps()
 		{
+			Synchronize();
 			CaptureCommands();
 			journal?.Record("request", description.RequestedSteps);
 			budget.Request(description.RequestedSteps);
@@ -80,6 +128,7 @@ namespace DLS.Game
 
 		public void ExportReplay()
 		{
+			Synchronize();
 			CaptureCommands();
 			if (journal == null) return;
 			try
@@ -125,14 +174,19 @@ namespace DLS.Game
 
 			if (UIDrawer.ActiveMenu == UIDrawer.MenuType.None)
 			{
-				Simulator.UpdateKeyboardInputFromMainThread();
+				pendingKeys = SimKeyboardHelper.ReadKeys();
 			}
 
 			inputPins = editModeChip.GetInputPins();
-			Simulator.ApplyModifications();
-			foreach (var view in chipViewStack) Simulator.Plan?.RestoreVisible(view.SimChip);
-			ViewedSimChip.IndexView();
-			ViewedChip.UpdateStateFromSim(ViewedSimChip, !CanEditViewedChip);
+			if (runningBatch)
+			{
+				publicationRequested = true;
+				// Give interactive pins immediate visual feedback even when the
+				// output of the current tick is not ready for publication.
+				if (CanEditViewedChip)
+					foreach (var pin in inputPins) pin.Pin.State = pin.Pin.PlayerInputState;
+			}
+			else PublishView();
 			if (Simulator.CacheWarning != null) { Debug.LogWarning(Simulator.CacheWarning); Simulator.CacheWarning = null; }
 			if (Diagnostic != null) { Debug.LogError(Diagnostic); Diagnostic = null; }
 
@@ -140,6 +194,15 @@ namespace DLS.Game
 			{
 				Debug_RunMainThreadSimStep();
 			}
+		}
+
+		void PublishView()
+		{
+			publicationRequested = false;
+			Simulator.ApplyModifications();
+			foreach (var view in chipViewStack) Simulator.Plan?.RestoreVisible(view.SimChip);
+			ViewedSimChip.IndexView();
+			ViewedChip.UpdateStateFromSim(ViewedSimChip, !CanEditViewedChip);
 		}
 
 		public void StartSimulation()
@@ -163,6 +226,7 @@ namespace DLS.Game
 
 		public void EnterViewMode(SubChipInstance subchip)
 		{
+			Synchronize();
 			if (chipLibrary.TryGetChipDescription(subchip.Description.Name, out ChipDescription description))
 			{
 				SimChip simChipToView = ViewedChip.SimChip.GetSubChipFromID(subchip.ID);
@@ -282,6 +346,7 @@ namespace DLS.Game
 
 		public void LoadDevChipOrCreateNewIfDoesntExist(string chipName)
 		{
+			Synchronize();
 			if (chipLibrary.TryGetChipDescription(chipName, out ChipDescription description))
 			{
 				controller = new ChipInteractionController(this);
@@ -308,6 +373,7 @@ namespace DLS.Game
 
 		internal void SetNewActiveDevChip(DevChipInstance devChip)
 		{
+			Synchronize();
 			editModeChip = devChip;
 			inputPins = devChip.GetInputPins();
 			chipViewStack.Clear();
@@ -323,6 +389,7 @@ namespace DLS.Game
 		// Key chip has been bound to a different key, so simulation must be updated
 		public void NotifyKeyChipBindingChanged(SubChipInstance keyChip, char newKey)
 		{
+			Synchronize();
 			SimChip simChip = rootSimChip.GetSubChipFromID(keyChip.ID);
 			Simulator.Configure(simChip, new uint[] { newKey });
 			keyChip.SetKeyChipActivationChar(newKey);
@@ -331,6 +398,7 @@ namespace DLS.Game
 		// Chip's pulse width has been changed, so simulation must be updated
 		public void NotifyPulseWidthChanged(SubChipInstance chip, uint widthNew)
 		{
+			Synchronize();
 			SimChip simChip = rootSimChip.GetSubChipFromID(chip.ID);
 			Simulator.Configure(simChip, new[] { widthNew });
 			chip.InternalData[0] = widthNew;
@@ -339,12 +407,14 @@ namespace DLS.Game
 		// Rom has been edited, so simulation must be updated
 		public void NotifyRomContentsEdited(SubChipInstance romChip)
 		{
+			Synchronize();
 			SimChip simChip = rootSimChip.GetSubChipFromID(romChip.ID);
 			Simulator.Configure(simChip, (uint[])romChip.InternalData.Clone());
 		}
 
 		public void NotifyLEDColourChanged(SubChipInstance ledChip, uint colIndex)
 		{
+			Synchronize();
 			SimChip simChip = rootSimChip.GetSubChipFromID(ledChip.ID);
 			Simulator.Configure(simChip, new[] { colIndex });
 			ledChip.InternalData[0] = colIndex;
@@ -352,6 +422,7 @@ namespace DLS.Game
 
 		public void DeleteChip(string chipToDeleteName)
 		{
+			Synchronize();
 			// If the current chip only contains the deleted chip directly as a subchip, it will be removed from the sim and everything is fine.
 			// However, if it is contained indirectly somewhere within one of the chip's subchips (or their subchips, etc), then it's a bit tricky (and
 			// potentially expensive for large chips) to hunt down all references within the simulation and remove them. So, for now at least, simply
@@ -530,10 +601,12 @@ namespace DLS.Game
 
 		public void RestartSimulation()
 		{
+			Synchronize();
 			description.Prefs_SimPaused = true;
 			Simulator.ApplyModifications();
 			Simulator.Reset(description.DeterministicSeed);
 			rootSimChip.Restart();
+			CompletedTick = 0;
 			budget = new TickBudget();
 			recording=false;
 			simPausedSingleStepCounter = 0;
@@ -542,11 +615,7 @@ namespace DLS.Game
 
 		public void NotifyExit()
 		{
-			lock (Boundary)
-			{
-				simThreadActive = false;
-				Monitor.PulseAll(Boundary);
-			}
+			using (EnterFrame()) simThreadActive = false;
 			if (!Monitor.IsEntered(Boundary)) JoinIfStopped();
 		}
 
@@ -566,6 +635,8 @@ namespace DLS.Game
 			{
 				lock (Boundary)
 				{
+					while (simThreadActive && (Volatile.Read(ref waitingForFrame) != 0 || synchronousRequests != 0))
+						Monitor.Wait(Boundary);
 					if (!simThreadActive) return;
 					try
 					{
@@ -575,6 +646,7 @@ namespace DLS.Game
 						Simulator.Model = description.Propagation;
 						Simulator.Pack = description.ExperimentalPack64;
 						if (Simulator.Prepare(rootSimChip)) budget.Suspend();
+						SimKeyboardHelper.Keys = pendingKeys;
 						CaptureCommands();
 						double now = timer.Elapsed.TotalSeconds;
 						int count = budget.Poll(description.Pace, targetTicksPerSecond, simPaused, now-previous);
@@ -589,10 +661,27 @@ namespace DLS.Game
 							Monitor.Wait(Boundary, budget.WaitMs);
 							continue;
 						}
-						int completed = Simulator.RunBatch(rootSimChip, inputPins, audioState.simAudio, count);
+						var root = rootSimChip;
+						var audio = audioState.simAudio;
+						Simulator.LatchInputs(root, inputPins);
+						runningBatch = true;
+						int completed;
+						Monitor.Exit(Boundary);
+						try
+						{
+							completed = Simulator.RunBatch(root, null, audio, count, ref synchronousRequests);
+						}
+						finally
+						{
+							Monitor.Enter(Boundary);
+							runningBatch = false;
+							Monitor.PulseAll(Boundary);
+						}
+						CompletedTick = Simulator.simulationFrame;
 						if (single) simPausedSingleStepCounter++;
 						else { simPausedSingleStepCounter = 0; budget.Complete(completed); }
 						stats.Add(now, completed, timer.Elapsed.TotalSeconds-now);
+						if (publicationRequested) PublishView();
 					}
 					catch (Exception e)
 					{
