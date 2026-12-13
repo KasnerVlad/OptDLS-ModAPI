@@ -17,6 +17,8 @@ namespace DLS.Simulation
     {
         static readonly string[] Args=Environment.GetCommandLineArgs();
         static readonly int Index=Array.IndexOf(Args,"-frameTest");
+        static int realTimeSeconds=10;
+        static int Duration => phase==0 ? 4 : phase==2 ? realTimeSeconds : 10;
         internal static bool Enabled => Index>=0;
         static string Folder => Path.GetFullPath(Args[Index+1]);
         internal static string DataPath => Path.Combine(Folder,"scratch");
@@ -31,6 +33,8 @@ namespace DLS.Simulation
         public static void Open(AudioState audio)
         {
             CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
+            int duration=Array.IndexOf(Args,"-frameRealTimeSeconds");
+            if(duration>=0) realTimeSeconds=Math.Max(10,int.Parse(Args[duration+1]));
             Application.runInBackground=true;
             Application.targetFrameRate=120;
             string source=Args[Index+2];
@@ -76,7 +80,7 @@ namespace DLS.Simulation
                 if(pins.Length>0) pins[0].Pin.PlayerInputState^=1;
                 inputIndex=next;
             }
-            if((stamp-phaseStart)<(phase==0 ? 4 : 10)*Stopwatch.Frequency) return;
+            if(stamp-phaseStart<Duration*Stopwatch.Frequency) return;
             project.description.Prefs_SimPaused=phase==3;
             project.description.Pace=phase==2 ? SimulationPace.Unlimited : SimulationPace.RealTime;
             project.description.Prefs_SimTargetStepsPerSecond=phase==0 ? 1000 : 20000;
@@ -90,7 +94,7 @@ namespace DLS.Simulation
             csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin}");
             previous=stamp;
             waiting=0;
-            if(elapsed<(phase==0 ? 4 : 10)) return;
+            if(elapsed<Duration) return;
             csv.Flush();
             Debug.Log($"FRAME_TEST {Names[phase]} {Screen.width}x{Screen.height} frame={Time.frameCount} tick={tick}");
             phaseStart=stamp;

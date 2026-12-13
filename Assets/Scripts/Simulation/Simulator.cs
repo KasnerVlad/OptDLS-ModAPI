@@ -140,7 +140,7 @@ namespace DLS.Simulation
 			if (ForceFull) Plan?.Refresh();
 			if (reference != null) reference.Tick();
 			else if (Model == PropagationModel.Snapshot) Plan.Tick();
-			else if (DenseReference || needsOrderPass || canDynamicReorderThisFrame && rootSimChip.Template?.Pure != true)
+			else if (DenseReference || needsOrderPass)
 			{
 				bool reordered = StepOrdered(rootSimChip,needsOrderPass);
 				Plan?.AfterOrderPass(reordered);
@@ -171,6 +171,9 @@ namespace DLS.Simulation
 
 		// The stack keeps chip boundaries and partial readiness exactly as in the
 		// original depth-first traversal, including the reversed local order.
+#if SIM_TEST || UNITY_EDITOR
+		internal static long OrderedChildren;
+#endif
 		static bool StepOrdered(SimChip root,bool reorder)
 		{
 			bool changed = false;
@@ -199,6 +202,9 @@ namespace DLS.Simulation
 					(children[pick],children[i])=(children[i],children[pick]);
 				}
 				var next=children[i];
+#if SIM_TEST || UNITY_EDITOR
+				OrderedChildren++;
+#endif
 				if (next.IsBuiltin)
 				{
 					ProcessBuiltinChip(next);
@@ -258,10 +264,12 @@ namespace DLS.Simulation
 			SimKeyboardHelper.RefreshInputState();
 		}
 
-		public static bool RandomBool()
+		public static bool RandomBool() => RandomBool(ref pcg_rngState);
+
+		internal static bool RandomBool(ref uint state)
 		{
-			pcg_rngState = pcg_rngState * 747796405 + 2891336453;
-			uint result = ((pcg_rngState >> (int)((pcg_rngState >> 28) + 4)) ^ pcg_rngState) * 277803737;
+			state = unchecked(state * 747796405 + 2891336453);
+			uint result = unchecked(((state >> (int)((state >> 28) + 4)) ^ state) * 277803737);
 			result = (result >> 22) ^ result;
 			return result < uint.MaxValue / 2;
 		}

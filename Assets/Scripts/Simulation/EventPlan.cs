@@ -9,14 +9,14 @@ namespace DLS.Simulation
 {
     // Each operation owns its writes. Wires are linked once, including the entry
     // and exit points where SimpleDLS may observe a late value.
-    internal sealed class EventPlan : IDisposable
+    internal sealed partial class EventPlan : IDisposable
     {
         sealed class Op
         {
             internal SimChip Chip;
             internal SimPin[] Read, Write;
-            internal bool Stage, Boundary;
-            internal int Rank, Degree, Level;
+            internal bool Stage, Boundary, DrawBefore, Pending;
+            internal int Rank, TimerId, Degree, Level;
             internal Region Region;
             internal LogicBlock Native;
             internal SimPin Resolve;
@@ -27,7 +27,7 @@ namespace DLS.Simulation
         readonly SimChip root;
         readonly bool snapshot;
         Op[] code, spare;
-        readonly Op[] recurrent, clocks, commits, keys, pulses;
+        readonly Op[] recurrent, clocks, buffer, keys, pulses;
         readonly Calendar calendar;
         ulong lastKeys;
         readonly Region[] regions;
@@ -104,8 +104,18 @@ namespace DLS.Simulation
             try { Emit(root); }
             catch { Dispose(); throw; }
             regions=blocks.ToArray();
+            bool selfFeed=false;
             foreach(var op in ops)
-                foreach(var p in op.Write) p.DrivesConflict=!snapshot && p.ConnectedTargetPins.Any(x=>x.numInputConnections>1);
+                foreach(var p in op.Write)
+                {
+                    p.DrivesConflict=false;
+                    if(snapshot) continue;
+                    foreach(var target in p.ConnectedTargetPins)
+                    {
+                        if(target.numInputConnections>1) p.DrivesConflict=true;
+                        if(!p.isInput && target.isInput && p.parentChip==target.parentChip) selfFeed=true;
+                    }
+                }
             if(snapshot)
             {
                 foreach(var pin in pins)
@@ -120,10 +130,16 @@ namespace DLS.Simulation
             }
             code=ops.ToArray();
             if(!snapshot) spare=new Op[code.Length];
+            if(selfFeed)
+            {
+                timerRanks=new int[code.Length];
+                order=new LocalOrder(this);
+            }
             for(int i=0;i<code.Length;i++)
             {
                 Op op=code[i];
-                op.Rank=i;
+                op.TimerId=op.Rank=i;
+                if(timerRanks!=null) timerRanks[i]=i;
                 if(op.Resolve!=null) op.Resolve.Resolver=i;
                 else foreach(var p in op.Read) p.Consumer=i;
             }
@@ -131,7 +147,7 @@ namespace DLS.Simulation
             keys=code.Where(o=>o.Chip?.ChipType==ChipType.Key).ToArray();
             pulses=code.Where(o=>o.Chip?.ChipType==ChipType.Pulse).ToArray();
             clocks=code.Where(o=>o.Chip?.ChipType==ChipType.Clock).ToArray();
-            commits=new Op[code.Length];
+            buffer=new Op[code.Length];
             external=new uint[root.InputPins.Length];
             var layout=new Tree64Layout(code.Length);
             try
@@ -203,11 +219,7 @@ namespace DLS.Simulation
             for(int i=0;i<code.Length;i++)
             {
                 var op=code[i];
-                if(op.Rank!=i)
-                {
-                    op.Rank=i;
-                    foreach(var p in op.Read) p.Consumer=i;
-                }
+                SetRank(op,i);
                 foreach(var p in op.Write) p.Sent=false;
                 op.Region?.Invalidate();
                 op.Native?.Invalidate();
@@ -218,6 +230,7 @@ namespace DLS.Simulation
 
         public void Tick()
         {
+            if(Simulator.canDynamicReorderThisFrame) order?.Update();
             for(int i=0;i<external.Length;i++)
             {
                 var p=root.InputPins[i];
@@ -235,7 +248,7 @@ namespace DLS.Simulation
                 period=Simulator.stepsPerClockTransition;
                 foreach(var op in clocks) current.Mark(op.Rank);
             }
-            calendar.Wake(Simulator.simulationFrame,current);
+            calendar.Wake(Simulator.simulationFrame,current,timerRanks);
             foreach(var op in recurrent) current.Mark(op.Rank);
             foreach(var op in conflicts)
             {
@@ -245,7 +258,7 @@ namespace DLS.Simulation
             Drain(false);
             if(snapshot)
             {
-                for(int i=0;i<commitCount;i++) Forward(commits[i],true);
+                for(int i=0;i<commitCount;i++) Forward(buffer[i],true);
                 commitCount=0;
                 Drain(true);
             }
@@ -264,6 +277,11 @@ namespace DLS.Simulation
                 {
                     Op op=code[current.Take(chunk,full ? bit++ : -1)];
                     Executed++;
+                    if(op.DrawBefore)
+                    {
+                        Simulator.RandomBool();
+                        op.DrawBefore=false;
+                    }
                     if(op.Resolve!=null)
                     {
                         var target=op.Resolve;
@@ -277,21 +295,21 @@ namespace DLS.Simulation
                     {
                         if(op.Native!=null) op.Native.Evaluate();
                         else if(op.Region!=null)
-                            calendar.Schedule(op.Rank,op.Region.Evaluate());
+                            calendar.Schedule(op.TimerId,op.Region.Evaluate());
                         else
                         {
                             Simulator.ProcessBuiltinChip(op.Chip);
                             if(op.Chip.ChipType==ChipType.Pulse)
-                                calendar.Schedule(op.Rank,op.Chip.PulseDue);
+                                calendar.Schedule(op.TimerId,op.Chip.PulseDue);
                             if(op.Chip.ChipType==ChipType.Clock)
                             {
                                 long now=Simulator.simulationFrame;
                                 long delta=period>0 ? period-now%period : long.MaxValue;
-                                calendar.Schedule(op.Rank,period<=0 || now>long.MaxValue-delta ? -1 : now+delta);
+                                calendar.Schedule(op.TimerId,period<=0 || now>long.MaxValue-delta ? -1 : now+delta);
                             }
                         }
                     }
-                    if(snapshot && op.Stage) commits[commitCount++]=op;
+                    if(snapshot && op.Stage) buffer[commitCount++]=op;
                     else Forward(op,publishing);
                 } while(current.Pending(chunk));
             }

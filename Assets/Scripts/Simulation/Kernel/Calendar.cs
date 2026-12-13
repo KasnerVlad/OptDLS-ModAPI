@@ -3,7 +3,7 @@ using Unity.Collections;
 
 namespace DLS.Kernel
 {
-    // At most one wake-up per rank. Timed regions own their remaining queue.
+    // One wake-up per stable operation ID, independent of traversal order. Timed regions own their remaining queue.
     public sealed class Calendar : IDisposable
     {
         struct Entry
@@ -70,13 +70,13 @@ namespace DLS.Kernel
             Place(i,item);
         }
 
-        public void Wake(long tick,Tree64 current)
+        public void Wake(long tick,Tree64 current,int[] ranks=null)
         {
             while(count>0 && heap[1].Tick<=tick)
             {
                 int rank=heap[1].Rank;
                 Schedule(rank,-1);
-                current.Mark(rank);
+                current.Mark(ranks==null ? rank : ranks[rank]);
             }
         }
 

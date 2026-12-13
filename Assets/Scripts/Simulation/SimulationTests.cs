@@ -47,11 +47,18 @@ namespace DLS.Simulation
             var builtin = BuiltinChipCreator.CreateAllBuiltinChipDescriptions();
             UpgradeHelper.ApplyVersionChanges(custom, builtin);
             library = new ChipLibrary(custom, builtin);
-            File.WriteAllText(folder+"/machine.txt", $"{Application.unityVersion} {Application.platform} {SystemInfo.processorType} {SystemInfo.operatingSystem} Stopwatch={Stopwatch.Frequency} seed=1 clock=4\n");
+            int orderIndex=Array.IndexOf(args,"-orderProbe");
+            File.WriteAllText(folder+"/machine.txt", $"{Application.unityVersion} {Application.platform} {SystemInfo.processorType} {SystemInfo.operatingSystem} Stopwatch={Stopwatch.Frequency} seed=1 clock={(orderIndex>=0 ? 250 : 4)}\n");
             using (var sha = System.Security.Cryptography.SHA256.Create())
                 File.WriteAllLines(folder+"/inputs.sha256", paths.Select(p=>BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(p))).Replace("-","").ToLowerInvariant()+" "+Path.GetFileName(p)));
             library.CacheDirectory=folder+"/cache";
             library.InvalidatePlans();
+            if(orderIndex>=0)
+            {
+                OrderProbe(args[orderIndex+1]);
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-alloc"))
             {
                 AllocationChecks();
@@ -87,6 +94,7 @@ namespace DLS.Simulation
             CacheChecks();
             Checks();
             LogicChecks();
+            LocalOrderChecks();
             ReplayChecks();
             ThreadChecks();
             StressChecks();

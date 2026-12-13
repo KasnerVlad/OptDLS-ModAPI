@@ -1,7 +1,8 @@
 param(
     [string]$Unity = 'D:\Unity\Versions\6000.3.22f1\Editor\Unity.exe',
     [switch]$Quick,
-    [string]$FrameProject
+    [string]$FrameProject,
+    [ValidateRange(10,3600)][int]$FrameRealTimeSeconds = 10
 )
 $ErrorActionPreference = 'Stop'
 $project = Split-Path $PSScriptRoot
@@ -27,7 +28,7 @@ function Invoke-SimulationProcess([string]$program, [string]$arguments) {
 Invoke-SimulationProcess $Unity "-batchmode -quit -projectPath `"$project`" -executeMethod SimulationBuild.Build -logFile `"$output\build.log`""
 if ($FrameProject) {
     $graphics = '-screen-fullscreen 0 -screen-width 1280 -screen-height 720 -force-d3d11'
-    Invoke-SimulationProcess (Join-Path $project 'Builds\Simulation\Sim.exe') "$graphics -frameTest `"$output`" `"$FrameProject`" -logFile `"$output\player.log`""
+    Invoke-SimulationProcess (Join-Path $project 'Builds\Simulation\Sim.exe') "$graphics -frameTest `"$output`" `"$FrameProject`" -frameRealTimeSeconds $FrameRealTimeSeconds -logFile `"$output\player.log`""
     if (!(Select-String -Path "$output\player.log" -SimpleMatch 'FRAME_TEST_OK' -Quiet)) { throw "Incomplete frame test in $output" }
     python "$PSScriptRoot\frame_report.py" $output
     if ($LASTEXITCODE -ne 0) { throw 'Frame verification failed' }
