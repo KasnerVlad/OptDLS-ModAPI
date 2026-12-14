@@ -68,6 +68,12 @@ namespace DLS.Game
         // frame lock. A cancelled request never advances the live random stream.
         void BuildOpening(Opening request)
         {
+            // Only the request identity is safe to inspect outside Boundary.
+            // Never capture the editable chip in a compiler or a cached plan.
+            void CheckCurrent()
+            {
+                if(opening!=request) throw new OperationCanceledException();
+            }
             EventPlan candidate=null;
             SimChip root=null;
             Exception failure=null;
@@ -81,18 +87,19 @@ namespace DLS.Game
                 OpeningBarrier?.Invoke();
                 var watch=Stopwatch.StartNew();
 #endif
-                if(opening!=request) throw new OperationCanceledException();
-                var definition=request.Library.Compiler.Compile(request.Root,request.Edits==0);
-                if(opening!=request) throw new OperationCanceledException();
+                CheckCurrent();
+                var definition=request.Library.Compiler.Compile(request.Root,request.Edits==0,CheckCurrent);
+                CheckCurrent();
 #if SIM_TEST || UNITY_EDITOR
                 CompileMs=watch.Elapsed.TotalMilliseconds;
                 watch.Restart();
 #endif
-                root=DefinitionCompiler.Instantiate(definition,-1,null,null,request.Random,request.Model==PropagationModel.SimpleDLS && Simulator.UseTables);
+                root=DefinitionCompiler.Instantiate(definition,-1,null,null,request.Random,
+                    request.Model==PropagationModel.SimpleDLS && Simulator.UseTables,CheckCurrent);
                 if(request.Edits!=0) root.Template=null;
                 root.IndexView();
                 if(request.Model==PropagationModel.SimpleDLS) depth=Simulator.Depth(root);
-                if(opening!=request) throw new OperationCanceledException();
+                CheckCurrent();
 #if SIM_TEST || UNITY_EDITOR
                 BindMs=watch.Elapsed.TotalMilliseconds;
                 watch.Restart();

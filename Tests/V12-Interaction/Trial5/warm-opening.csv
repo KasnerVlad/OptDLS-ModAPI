@@ -1,0 +1,2 @@
+load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick
+362.429,400.801,1327.968,108,556.579,217.748,185.913,0,113,0,401.088,8.198,66.087,1

@@ -1,0 +1,3 @@
+Проверка прервана в OpeningChecks на условии requested opening steps.
+Стенд записал RequestedSteps в локальную копию структуры ProjectDescription, и проект получил ноль.
+Исправленный запуск находится в Tests/V12-Interrupt2. Эти данные не входят в итоговую серию.

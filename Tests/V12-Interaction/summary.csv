@@ -1,0 +1,5 @@
+phase,kind,n,median_load_project_ms,median_first_update_ms,median_ready_ms,median_frames_while_loading,median_compile_ms,median_bind_ms,median_plan_ms,median_accepted_ms,median_echo_ms,median_step_published_ms,median_first_tick_ms,max_ready_ms,max_first_update_ms,max_accepted_ms,max_echo_ms,max_step_published_ms,max_first_tick_ms
+cold,opening,7,316.923,351.22,2242.944,222.0,1454.18,232.157,231.028,351.623,7.894,67.388,2300.488,2345.047,422.67,423.009,8.186,93.242,2412.435
+cold,reopen,7,1.337,7.833,281.82,32.0,0.002,202.473,68.281,7.833,8.364,58.874,341.54,450.957,8.437,8.437,9.845,66.899,510.097
+warm,opening,7,321.995,361.633,1311.082,112.0,559.085,212.036,224.815,361.927,8.579,59.282,1377.751,1494.561,455.231,455.547,10.066,66.669,1560.705
+warm,reopen,7,1.353,8.618,328.441,38.0,0.002,178.901,78.676,8.618,8.231,58.258,379.335,438.774,13.998,13.999,9.391,59.606,497.571

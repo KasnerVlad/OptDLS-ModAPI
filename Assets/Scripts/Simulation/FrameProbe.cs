@@ -33,6 +33,9 @@ namespace DLS.Simulation
         static int reopen;
         static long openStart,loaded,firstFrame;
         static int loadingFrames;
+        static long accepted, echoed, prepared, stepTick;
+        static uint requested;
+        static bool openingDone;
 
         public static void Open(AudioState audio)
         {
@@ -69,6 +72,48 @@ namespace DLS.Simulation
         public static void StartWait() => waitStart=Stopwatch.GetTimestamp();
         public static void EndWait() => waiting+=Stopwatch.GetTimestamp()-waitStart;
 
+        // Measure a real editor command, the next update showing the level,
+        // and a paused step that consumes it. No simulated pointer latency.
+        static void ProbeOpening(Project project)
+        {
+            var pin=project.ViewedChip.GetInputPins()[0];
+            if(accepted==0)
+            {
+                if(!project.IsOpening || !project.CanEditViewedChip)
+                    throw new InvalidOperationException("Missed opening input window");
+                uint before=pin.Pin.PlayerInputState;
+                pin.ToggleState(0);
+                requested=pin.Pin.PlayerInputState;
+                if(requested==before) throw new InvalidOperationException("Input not accepted");
+                accepted=Stopwatch.GetTimestamp();
+                return;
+            }
+            if(echoed==0 && pin.Pin.State==requested) echoed=stamp;
+            if(project.IsOpening) return;
+            if(prepared==0)
+            {
+                prepared=stamp;
+                stepTick=project.CompletedTick+1;
+                project.advanceSingleSimStep=true;
+                return;
+            }
+            if(project.CompletedTick<stepTick || project.ViewedChip.PublishedTick<stepTick) return;
+            if(project.CompletedTick!=stepTick || echoed==0 ||
+               project.rootSimChip.GetSimPinFromAddress(pin.Pin.Address).State!=requested)
+                throw new InvalidOperationException("First step lost input or ran twice");
+            double ms=1000d/Stopwatch.Frequency;
+            File.WriteAllText(Path.Combine(Folder,reopen==0?"opening.csv":"reopen.csv"),
+                "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick\n"+
+                $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(prepared-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs},{(accepted-openStart)*ms:F3},{(echoed-accepted)*ms:F3},{(stamp-prepared)*ms:F3},{stepTick}\n");
+            if(reopen!=0) { openingDone=true; return; }
+            reopen++;
+            loadingFrames=0;
+            firstFrame=accepted=echoed=prepared=0;
+            openStart=Stopwatch.GetTimestamp();
+            project.LoadDevChipOrCreateNewIfDoesntExist(project.ActiveDevChipName);
+            loaded=Stopwatch.GetTimestamp();
+        }
+
         // Called inside the same command boundary as ordinary UI actions.
         public static void Drive(Project project)
         {
@@ -76,23 +121,29 @@ namespace DLS.Simulation
             stamp=Stopwatch.GetTimestamp();
             if(firstFrame==0) firstFrame=stamp;
             if(project.IsOpening) loadingFrames++;
-            else if(!ready)
+            if(OpeningOnly)
+            {
+                try
+                {
+                    if(stamp-openStart>60L*Stopwatch.Frequency) throw new TimeoutException("Opening command");
+                    ProbeOpening(project);
+                }
+                catch(Exception error)
+                {
+                    finished=true;
+                    csv.Dispose();
+                    Debug.LogException(error);
+                    Application.Quit(1);
+                    return;
+                }
+            }
+            else if(!project.IsOpening && !ready)
             {
                 ready=true;
                 double ms=1000d/Stopwatch.Frequency;
                 File.WriteAllText(Path.Combine(Folder,reopen==0?"opening.csv":"reopen.csv"),
                     "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs\n"+
                     $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(stamp-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs}\n");
-                if(OpeningOnly && reopen==0)
-                {
-                    reopen++;
-                    ready=false;
-                    loadingFrames=0;
-                    firstFrame=0;
-                    openStart=Stopwatch.GetTimestamp();
-                    project.LoadDevChipOrCreateNewIfDoesntExist(project.ActiveDevChipName);
-                    loaded=Stopwatch.GetTimestamp();
-                }
             }
             tick=project.CompletedTick;
             published=project.ViewedChip.PublishedTick;
@@ -120,7 +171,7 @@ namespace DLS.Simulation
             csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin}");
             previous=stamp;
             waiting=0;
-            if(OpeningOnly && ready)
+            if(OpeningOnly && openingDone)
             {
                 finished=true;
                 csv.Dispose();

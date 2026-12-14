@@ -56,7 +56,7 @@ namespace DLS.Simulation
             return n;
         }
 
-        internal static TruthTable Create(SimChip chip, Definition definition)
+        internal static TruthTable Create(SimChip chip, Definition definition, Action checkpoint=null)
         {
             int n = Width(chip.InputPins), m = Width(chip.OutputPins);
             if (n>16 || m==0 || (long)m*(1<<n) > 64*1024*1024) return null;
@@ -69,6 +69,7 @@ namespace DLS.Simulation
             var program = new PureProgram(chip);
             for (int row=0;row<t.rowCount;row++)
             {
+                if((row & 63)==0) checkpoint?.Invoke();
                 int index = row;
                 foreach (var p in chip.InputPins)
                 {
@@ -213,8 +214,9 @@ namespace DLS.Simulation
             }
         }
 
-        public Definition Compile(ChipDescription d, bool persist = true)
+        public Definition Compile(ChipDescription d, bool persist = true, Action checkpoint=null)
         {
+            checkpoint?.Invoke();
             if (known.TryGetValue(d,out var ready)) return ready;
             if (path.Contains(d.Name,ChipDescription.NameComparer))
                 throw new InvalidDataException("Recursive definition: "+string.Join(" -> ",path)+" -> "+d.Name);
@@ -222,7 +224,8 @@ namespace DLS.Simulation
             try
             {
                 var def = new Definition { Source=d,Interactive=UseImages };
-                def.Children = d.SubChips.Select(x=>Compile(library.GetChipDescription(x.Name))).ToArray();
+                def.Children = d.SubChips.Select(x=>Compile(library.GetChipDescription(x.Name),true,checkpoint)).ToArray();
+                checkpoint?.Invoke();
                 def.Hash = ArtifactCache.Graph(d,def.Children,out string source);
                 if (d.ChipType != ChipType.Custom)
                 {
@@ -237,7 +240,8 @@ namespace DLS.Simulation
                 else
                 {
                     def.Depth=1+def.Children.Select(c=>c.Depth).DefaultIfEmpty().Max();
-                    Analyze(def);
+                    Analyze(def,checkpoint);
+                    checkpoint?.Invoke();
                     bool saved = persist && library.TryGetChipDescription(d.Name ?? "",out var original) && original==d;
                     var image=UseImages && saved && library.CacheDirectory!=null ? new ProgramImage(library.CacheDirectory,def) : null;
                     bool loaded=image?.TryLoad()==true;
@@ -247,16 +251,19 @@ namespace DLS.Simulation
                         def.Table = saved ? cache.ReadTable(def,source) : null;
                         if (def.Table == null)
                         {
-                            var scratch = Instantiate(def,-1,null);
-                            def.Table = TruthTable.Create(scratch,def);
+                            var scratch = Instantiate(def,-1,null,checkpoint:checkpoint);
+                            def.Table = TruthTable.Create(scratch,def,checkpoint);
+                            checkpoint?.Invoke();
                             if (def.Table != null && def.Table.snapshotStrategy=="timed" && def.Delay>1)
-                                def.Table.startupEvents = SnapshotReference.Startup(Instantiate(def,-1,null),def.Delay);
+                                def.Table.startupEvents = SnapshotReference.Startup(Instantiate(def,-1,null,checkpoint:checkpoint),def.Delay);
+                            checkpoint?.Invoke();
                             if (saved && def.Table!=null) cache.WriteTable(def,source);
                         }
                         if (def.Table?.directOp!=null) def.Delay=def.History=1;
                     }
                     if (saved)
                     {
+                        checkpoint?.Invoke();
                         def.Storage=cache;
                         def.SourceHash=source;
                         if(!loaded)
@@ -284,7 +291,7 @@ namespace DLS.Simulation
         internal static bool IsRoute(ChipType type) =>
             type is >= ChipType.Merge_1To4Bit and <= ChipType.Split_8To1Bit || ChipTypeHelper.IsBusOriginType(type) || ChipTypeHelper.IsBusTerminusType(type);
 
-        static void Analyze(Definition def)
+        static void Analyze(Definition def, Action checkpoint)
         {
             var d=def.Source;
             int n=def.Children.Length;
@@ -323,6 +330,7 @@ namespace DLS.Simulation
             var exits=new List<(int source,int pin)>();
             foreach (var w in d.Wires)
             {
+                if((route & 255)==0) checkpoint?.Invoke();
                 var a=w.SourcePinAddress; var b=w.TargetPinAddress;
                 var key=(b.PinOwnerID,b.PinID);
                 if (!ports.TryGetValue((a.PinOwnerID,a.PinID),out var src) || !ports.TryGetValue(key,out var dst)
@@ -421,7 +429,7 @@ namespace DLS.Simulation
         // Only the deletion/relink path supplies an old tree. Consume unchanged
         // instances in place at a stopped batch boundary, retaining their queues,
         // memory, internal connections and ordering without spending RNG draws.
-        public static SimChip Instantiate(Definition def,int id,uint[] state,SimChip previous=null,SimulationRandom random=null,bool lazy=false)
+        public static SimChip Instantiate(Definition def,int id,uint[] state,SimChip previous=null,SimulationRandom random=null,bool lazy=false,Action checkpoint=null)
         {
             var d=def.Source;
             // Closed LUT instances cannot contain state, conflicts or foreign effects.
@@ -431,6 +439,7 @@ namespace DLS.Simulation
             var children=def.Children.Length==0 ? Array.Empty<SimChip>() : new SimChip[def.Children.Length];
             for(int i=0;i<children.Length;i++)
             {
+                if((i & 255)==0) checkpoint?.Invoke();
                 var sub=d.SubChips[i];
                 var old=previous?.TryGetSubChipFromID(sub.ID).chip;
                 if(old?.Template!=null && old.Template.Hash==def.Children[i].Hash)
@@ -443,7 +452,7 @@ namespace DLS.Simulation
                 else
                 {
                     if(old?.Template!=null && !ChipDescription.NameMatch(old.Template.Source.Name,sub.Name)) old=null;
-                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData,old,random,lazy && !def.Pure);
+                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData,old,random,lazy && !def.Pure,checkpoint);
                 }
             }
             bool rom=d.ChipType==ChipType.Rom_256x16;

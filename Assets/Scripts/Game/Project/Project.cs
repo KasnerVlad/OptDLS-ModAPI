@@ -380,6 +380,17 @@ namespace DLS.Game
 		internal void SetNewActiveDevChip(DevChipInstance devChip)
 		{
 			Synchronize();
+			// Pending commands belong to the editor instance. Rebuilding the
+			// same instance after a wire edit must keep them.
+			if (editModeChip != null && editModeChip != devChip)
+			{
+				budget = new TickBudget();
+				queuedRequests = 0;
+				advanceSingleSimStep = false;
+				simPausedSingleStepCounter = 0;
+				recording = false;
+				journal = null;
+			}
 			opening = null;
 			editModeChip = devChip;
 			inputPins = devChip.GetInputPins();

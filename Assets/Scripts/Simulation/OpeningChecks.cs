@@ -89,10 +89,50 @@ namespace DLS.Simulation
             Simulator.Model=PropagationModel.SimpleDLS;
         }
 
+        static void CheckCancelledCompile(TextWriter log)
+        {
+            var circuit=new Circuit();
+            var pins=Enumerable.Range(0,12).Select(_=>circuit.Input()).ToArray();
+            circuit.Output(circuit.Gate("NAND",pins[0],pins[1]));
+            var desc=circuit.Description("cancel during table");
+            var isolated=library.Snapshot(desc);
+            isolated.CacheDirectory=null;
+            isolated.InvalidatePlans();
+            var source=isolated.GetChipDescription(desc.Name);
+            var def=isolated.Compiler.Compile(source);
+            int checks=0;
+            var scratch=DefinitionCompiler.Instantiate(def,-1,null);
+            try
+            {
+                TruthTable.Create(scratch,def,()=>
+                {
+                    if(++checks==2) throw new OperationCanceledException();
+                });
+                throw new Exception("LUT cancellation ignored");
+            }
+            catch(OperationCanceledException) { Check(checks==2,"LUT checkpoint count"); }
+            isolated.InvalidatePlans();
+            int visits=0;
+            try
+            {
+                isolated.Compiler.Compile(source,true,()=>
+                {
+                    if(++visits==2) throw new OperationCanceledException();
+                });
+                throw new Exception("Child compilation cancellation ignored");
+            }
+            catch(OperationCanceledException) { Check(visits==2,"child checkpoint count"); }
+            var retry=isolated.Compiler.Compile(source);
+            Check(retry.Table.rowCount==4096 && retry.Table.values.SequenceEqual(def.Table.values),
+                "cancelled compiler retained incomplete definition");
+            log.WriteLine("Cancelled child compilation and LUT after 64 rows, retried 4096 rows OK");
+        }
+
         static void OpeningChecks()
         {
             TailAndConflictChecks();
             using var log=new StreamWriter(folder+"/opening-checks.txt"){AutoFlush=true};
+            CheckCancelledCompile(log);
             using(var csv=new StreamWriter(folder+"/kernel.csv"))
             {
                 csv.WriteLine("burst,width,first_ranks,idle_ranks,one_ranks,active_lanes");
@@ -236,6 +276,18 @@ namespace DLS.Simulation
             File.WriteAllBytes(path,new byte[]{1,2,3});
             Check(Load().Table.values.SequenceEqual(cold.Table.values) && new FileInfo(path).Length>64,"binary recovery");
             log.WriteLine("Binary image warm reload and truncated file recovery OK");
+            // A regular file in the directory position makes all cache writes
+            // fail deterministically without touching user permissions.
+            string blocked=Path.Combine(folder,"scratch","unwritable");
+            File.WriteAllText(blocked,"keep");
+            sample.CacheDirectory=blocked;
+            var warning=Simulator.CacheWarning;
+            Simulator.CacheWarning=null;
+            var fallback=Load();
+            Check(fallback.Table.values.SequenceEqual(cold.Table.values) &&
+                File.ReadAllText(blocked)=="keep" && Simulator.CacheWarning!=null,"cache write fallback");
+            Simulator.CacheWarning=warning;
+            log.WriteLine("Unavailable cache directory preserved source logic and blocking file");
             var saved=library.CacheDirectory;
             var settings=new ProjectDescription { ProjectName="MainTest",Prefs_SimPaused=true,DeterministicSeed=1 };
             var project=new Project(settings,library){audioState=new AudioState()};
@@ -305,6 +357,42 @@ namespace DLS.Simulation
                 var revised=Reopen();
                 Check(project.ReusedGraphs==1 && revised.Template!=original.Template,"library version invalidation");
                 log.WriteLine("Reused a compiled graph with isolated pins and invalidated it on library change");
+                started.Reset();
+                resume.Reset();
+                using(project.EnterFrame())
+                {
+                    project.SetNewActiveDevChip(DevChipInstance.LoadFromDescriptionTest(library.GetChipDescription("AND"),library).devChip);
+                    project.RefreshOpening();
+                    project.description.RequestedSteps=17;
+                    project.RequestSteps();
+                    project.advanceSingleSimStep=true;
+                    Check(project.PendingSteps==17,"requested opening steps");
+                }
+                Check(started.Wait(10000),"second opening blocked");
+                using(project.EnterFrame())
+                {
+                    project.SetNewActiveDevChip(DevChipInstance.LoadFromDescriptionTest(library.GetChipDescription("XOR"),library).devChip);
+                    project.RefreshOpening();
+                    Check(project.PendingSteps==0 && !project.advanceSingleSimStep,"commands leaked across roots");
+                }
+                resume.Set();
+                timer.Restart();
+                while(true)
+                {
+                    using(project.EnterFrame())
+                    {
+                        if(project.Diagnostic!=null) throw new Exception(project.Diagnostic);
+                        if(!project.IsOpening)
+                        {
+                            Check(project.DiscardedPlans==2 && project.CompletedTick==1 &&
+                                project.rootSimChip.Template==revised.Template,"superseded root published");
+                            break;
+                        }
+                    }
+                    Check(timer.ElapsedMilliseconds<15000,"root switch timeout");
+                    Thread.Sleep(1);
+                }
+                log.WriteLine("Switching the opening root discarded the old plan, 17 requests and one step");
             }
             finally
             {
