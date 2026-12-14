@@ -199,12 +199,16 @@ namespace DLS.Game
 			}
 		}
 
+		readonly List<SimChip> viewPath = new();
 		void PublishView()
 		{
 			if (IsOpening) return;
 			publicationRequested = false;
 			Simulator.ApplyModifications();
-			foreach (var view in chipViewStack) Simulator.Plan?.RestoreVisible(view.SimChip);
+			// A native child's slot range is bound when its parent is visited.
+			foreach (var view in chipViewStack) viewPath.Add(view.SimChip);
+			for (int i=viewPath.Count-1;i>=0;i--) Simulator.Plan?.RestoreVisible(viewPath[i]);
+			viewPath.Clear();
 			ViewedSimChip.IndexView();
 			ViewedChip.UpdateStateFromSim(ViewedSimChip, !CanEditViewedChip);
 		}

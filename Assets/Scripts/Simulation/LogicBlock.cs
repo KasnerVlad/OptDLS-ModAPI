@@ -14,20 +14,30 @@ namespace DLS.Simulation
     {
         readonly NativeLogic program;
         readonly int[] outputs;
+        readonly int[] viewSlots;
         readonly SimChip chip;
         PureProgram view;
         internal sealed class Recipe
         {
-            internal int[] Outputs;
+            internal int[] Outputs, ViewSlots;
             internal Instruction[] Code;
             internal int Size,Groups;
             internal (bool,bool,bool,bool,bool) Options;
         }
         readonly uint[] inputs;
         bool pending;
+        long version;
+        readonly int instructionCount;
+        int scansLeft,previousChanges;
+        bool busy;
+        internal static bool Adaptive=true;
         internal static string Profile;
         internal static bool RanBurst;
         internal static int Generated, Restored;
+#if SIM_TEST || UNITY_EDITOR
+        internal static bool CollectCost;
+        internal static long Calls,KernelTime,InputTime,Ranks,Lanes,Instructions,GroupCount;
+#endif
         internal bool Packed => program.GroupCount>0;
         internal static bool Simplify=true,Fold=true,Cse=true;
 
@@ -39,6 +49,8 @@ namespace DLS.Simulation
             if(root.Template.Recipe is { } saved && saved.Options==options)
             {
                 outputs=saved.Outputs;
+                viewSlots=saved.ViewSlots;
+                instructionCount=saved.Code.Length;
                 program=new NativeLogic(saved.Code,saved.Size,saved.Groups);
                 Restored++;
                 program[0]=0xffff0000;
@@ -128,10 +140,23 @@ namespace DLS.Simulation
                     foreach(var target in p.ConnectedTargetPins) slots[target]=Slot(p);
             }
             outputs=root.OutputPins.Select(Slot).ToArray();
+            viewSlots=new int[ViewSize(root.Template)];
+            void MapView(SimChip parent,int start)
+            {
+                foreach(var child in parent.SubChips)
+                {
+                    int at=start+parent.Template.ViewOffsets[child.CreationIndex];
+                    foreach(var pin in child.InputPins) viewSlots[at++]=Slot(pin);
+                    foreach(var pin in child.OutputPins) viewSlots[at++]=Slot(pin);
+                    if(!child.IsBuiltin && !PureProgram.LowerBasic(child.Template)) MapView(child,at);
+                }
+            }
+            MapView(root,0);
             var scalar=ops.ToArray();
             Instruction[] chosen=scalar;
             program=Simulator.Pack ? SelectProgram(scalar,size,inputs.Length,root.Template,out chosen) : new NativeLogic(scalar,size,0);
-            root.Template.Recipe=new Recipe { Outputs=outputs,Code=chosen,Size=size,Groups=program.GroupCount,Options=options };
+            instructionCount=chosen.Length;
+            root.Template.Recipe=new Recipe { Outputs=outputs,ViewSlots=viewSlots,Code=chosen,Size=size,Groups=program.GroupCount,Options=options };
             Generated+=chosen.Length;
             root.Template.Image?.Save();
             program[0]=0xffff0000;
@@ -251,37 +276,160 @@ namespace DLS.Simulation
             return times;
         }
 
-        internal bool CanBatch => program.CanBatch;
-        internal int RunTicks(int count,ref int requests,out uint last)
+        // Creation indices survive SimpleDLS traversal reordering. Share the
+        // layout per definition and store only slot numbers in the image.
+        internal static int ViewSize(Definition d)
         {
-            for(int i=0;i<inputs.Length;i++) program[i+3]=inputs[i]=chip.InputPins[i].State;
+            if(d.ViewOffsets!=null) return d.ViewOffsets[^1];
+            var offsets=new int[d.Children.Length+1];
+            int size=0;
+            for(int i=0;i<d.Children.Length;i++)
+            {
+                var child=d.Children[i];
+                offsets[i]=size;
+                size=checked(size+child.Source.InputPins.Length+child.Source.OutputPins.Length);
+                if(child.Source.ChipType==ChipType.Custom && !PureProgram.LowerBasic(child))
+                    size=checked(size+ViewSize(child));
+            }
+            offsets[^1]=size;
+            d.ViewOffsets=offsets;
+            return size;
+        }
+
+        // Keep full replay for explicit state inspection and journaling.
+        // The editor needs only the direct children of the open chip.
+        internal sealed class VisibleLevel
+        {
+            readonly LogicBlock block;
+            readonly int start;
+            long published=-1;
+            PureProgram folded;
+            internal VisibleLevel(LogicBlock block,int start=0)
+            {
+                this.block=block;
+                this.start=start;
+            }
+
+            internal void Publish(SimChip parent,Dictionary<SimChip,VisibleLevel> levels)
+            {
+                if(parent.Template==null || published==block.version) return;
+                bool bind=published<0;
+                published=block.version;
+                if(start<0)
+                {
+                    // A folded primitive has no separate internal native slots.
+                    if(block.pending) (folded ??= new PureProgram(parent)).Run();
+                    return;
+                }
+                foreach(var child in parent.SubChips)
+                {
+                    int at=start+parent.Template.ViewOffsets[child.CreationIndex];
+                    if(bind && !child.IsBuiltin)
+                    {
+                        int inner=PureProgram.LowerBasic(child.Template) ? -1 :
+                            at+child.InputPins.Length+child.OutputPins.Length;
+                        levels[child]=new VisibleLevel(block,inner);
+                    }
+                    if(!block.pending) continue;
+                    // Author IDs were established by the ordered first tick.
+                    // Native blocks cannot contain multi-driver connections.
+                    foreach(var pin in child.InputPins) pin.State=block.program[block.viewSlots[at++]];
+                    foreach(var pin in child.OutputPins) pin.State=block.program[block.viewSlots[at++]];
+                }
+            }
+        }
+
+        internal bool CanBatch => program.CanBatch;
+
+        // Avoid queueing every instruction in repeatedly dense scalar DAGs.
+        // Require two busy samples, resample periodically and stop immediately
+        // when input activity falls. This predicts cost only, never results.
+        bool BindInputs()
+        {
+            int changed=0;
+            for(int i=0;i<inputs.Length;i++)
+            {
+                uint value=chip.InputPins[i].State;
+                if(inputs[i]!=value) changed++;
+                program[i+3]=inputs[i]=value;
+            }
+            if(!Adaptive || !program.CanBatch || Packed || changed==0) return false;
+            if(changed<previousChanges)
+            {
+                scansLeft=0;
+                busy=false;
+            }
+            previousChanges=changed;
+            if(scansLeft==0) return false;
+            scansLeft--;
+            return true;
+        }
+
+        void SampleActivity(bool scan)
+        {
+            if(scan || !Adaptive || !program.CanBatch || Packed || program.LastRanks==0) return;
+            bool dense=program.LastRanks>=instructionCount/4;
+            if(dense && busy) scansLeft=15;
+            busy=dense;
+        }
+
+        internal int RunTicks(int count,bool active,ref int requests,out uint last)
+        {
+            bool scan=BindInputs();
             var rng=Simulator.rng;
-            int done=program.RunTicks(Simulator.Burst,count,rng.table,ref rng.i,ref rng.j,ref requests,out last);
+            int done=program.RunTicks(Simulator.Burst,count,rng.table,ref rng.i,ref rng.j,ref requests,out last,scan);
+            SampleActivity(scan);
             rng.draws+=done;
             RanBurst |= program.BurstExecuted;
             for(int i=0;i<outputs.Length;i++) chip.OutputPins[i].State=program[outputs[i]];
-            pending=true;
+            if(active) { pending=true; version++; }
             return done;
         }
 
         public void Evaluate()
         {
-            for(int i=0;i<inputs.Length;i++) program[i+3]=inputs[i]=chip.InputPins[i].State;
-            program.Run(Simulator.Burst);
+#if SIM_TEST || UNITY_EDITOR
+            long start=CollectCost ? Stopwatch.GetTimestamp() : 0;
+#endif
+            bool scan=BindInputs();
+#if SIM_TEST || UNITY_EDITOR
+            long entered=CollectCost ? Stopwatch.GetTimestamp() : 0;
+#endif
+            program.Run(Simulator.Burst,scan);
+#if SIM_TEST || UNITY_EDITOR
+            if(CollectCost)
+            {
+                KernelTime+=Stopwatch.GetTimestamp()-entered;
+                InputTime+=entered-start;
+                Calls++;
+                Ranks+=program.LastRanks;
+                Lanes+=program.LastLanes;
+                Instructions+=chip.Template.Recipe.Code.Length;
+                GroupCount+=program.GroupCount;
+            }
+#endif
             RanBurst |= program.BurstExecuted;
+            SampleActivity(scan);
             for(int i=0;i<outputs.Length;i++) chip.OutputPins[i].State=program[outputs[i]];
             pending=true;
+            version++;
         }
 
-        public void Invalidate() => pending=false;
+        public void Invalidate() { pending=busy=false; scansLeft=previousChanges=0; version++; }
 
         public void Restore()
         {
             if(!pending) return;
+#if SIM_TEST
+            long start=Stopwatch.GetTimestamp();
+#endif
             for(int i=0;i<inputs.Length;i++) (chip.InputPins[i].State,inputs[i])=(inputs[i],chip.InputPins[i].State);
             (view ??= new PureProgram(chip)).Run();
             for(int i=0;i<inputs.Length;i++) (chip.InputPins[i].State,inputs[i])=(inputs[i],chip.InputPins[i].State);
             pending=false;
+#if SIM_TEST
+            FrameProbe.ViewRestored(start);
+#endif
         }
 
         public void Dispose() => program.Dispose();

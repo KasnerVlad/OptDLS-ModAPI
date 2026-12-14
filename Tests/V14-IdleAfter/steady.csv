@@ -1,0 +1,4 @@
+phase,seconds,frames,fps,tps,fps_counter_median,full_replays,full_replay_ms
+RealTime1000,7.9999,946,118.252,999.892,118.17,0,0.0
+RealTime20000,7.9988,946,118.268,20003.103,118.31,0,0.0
+Unlimited,8.005,947,118.302,131854072.067,118.37,0,0.0

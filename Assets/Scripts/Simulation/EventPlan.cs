@@ -35,6 +35,7 @@ namespace DLS.Simulation
         ulong lastKeys;
         readonly Region[] regions;
         readonly List<LogicBlock> native=new();
+        readonly Dictionary<SimChip,LogicBlock.VisibleLevel> visible=new();
         readonly uint[] external;
         readonly Op single;
         readonly List<Op> conflicts = new();
@@ -263,7 +264,7 @@ namespace DLS.Simulation
                 external[i]=state;
             }
             if(active) Executed++;
-            return code[0].Native.RunTicks(count,ref requests,out last);
+            return code[0].Native.RunTicks(count,active,ref requests,out last);
         }
 
         public void Tick()
@@ -430,7 +431,10 @@ namespace DLS.Simulation
 
         internal void RestoreVisible(SimChip c)
         {
-            if(c.Entry>=0 && c.Entry<code.Length && code[c.Entry].Chip==c) code[c.Entry].Native?.Restore();
+            if(!visible.TryGetValue(c,out var level) && c.Entry>=0 && c.Entry<code.Length &&
+                code[c.Entry].Chip==c && code[c.Entry].Native is { } block)
+                visible[c]=level=new LogicBlock.VisibleLevel(block);
+            level?.Publish(c,visible);
             c.Region?.Restore();
         }
 

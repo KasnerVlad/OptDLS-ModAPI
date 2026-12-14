@@ -19,6 +19,15 @@ namespace DLS.Simulation
         static readonly int Index=Array.IndexOf(Args,"-frameTest");
         static int realTimeSeconds=10;
         static int inputRate=8;
+        static bool waitForPlan;
+        static long planReady;
+        static long restoreTime;
+        static int restores;
+        internal static void ViewRestored(long start)
+        {
+            restoreTime+=Stopwatch.GetTimestamp()-start;
+            restores++;
+        }
         static int Duration => phase==0 ? 4 : phase==2 ? realTimeSeconds : 10;
         internal static bool Enabled => Index>=0;
         static string Folder => Path.GetFullPath(Args[Index+1]);
@@ -45,12 +54,15 @@ namespace DLS.Simulation
             int duration=Array.IndexOf(Args,"-frameRealTimeSeconds");
             if(duration>=0) realTimeSeconds=Math.Max(10,int.Parse(Args[duration+1]));
             int rate=Array.IndexOf(Args,"-frameInputHz");
-            if(rate>=0) inputRate=Math.Max(1,Math.Min(120,int.Parse(Args[rate+1])));
+            if(rate>=0) inputRate=Math.Max(0,Math.Min(120,int.Parse(Args[rate+1])));
             Application.runInBackground=true;
             Application.targetFrameRate=120;
             string source=Args[Index+2];
             const string name="32-bit Computer";
-            const string chip="32-bit ALU&Reg";
+            int selected=Array.IndexOf(Args,"-frameChip");
+            string chip=selected>=0?Args[selected+1]:"32-bit ALU&Reg";
+            waitForPlan=selected>=0 && !OpeningOnly;
+            File.WriteAllText(Path.Combine(Folder,"stimulus.txt"),$"{chip}\ninputHz={inputRate}\n");
             Directory.CreateDirectory(SavePaths.GetChipsPath(name));
             foreach(string path in Directory.GetFiles(Path.Combine(source,"Chips"),"*.json"))
                 File.Copy(path,Path.Combine(SavePaths.GetChipsPath(name),Path.GetFileName(path)),true);
@@ -68,7 +80,7 @@ namespace DLS.Simulation
             if(Main.ActiveProject.ViewedChip.ChipName!=chip) throw new InvalidDataException(chip);
             File.WriteAllText(Path.Combine(Folder,"device.txt"),$"{Application.unityVersion} {SystemInfo.processorType} {SystemInfo.graphicsDeviceName} {SystemInfo.graphicsDeviceType} {settings.Propagation} pack={settings.ExperimentalPack64} seed={settings.DeterministicSeed} clock={settings.Prefs_SimStepsPerClockTick}");
             csv=new StreamWriter(Path.Combine(Folder,"frames.csv"));
-            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin");
+            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin,restore_calls,restore_ms,display_fps");
             phaseStart=previous=Stopwatch.GetTimestamp();
             Debug.Log("FRAME_TEST_READY");
         }
@@ -146,6 +158,9 @@ namespace DLS.Simulation
             else if(!project.IsOpening && !ready)
             {
                 ready=true;
+                planReady=stamp;
+                if(Array.IndexOf(Args,"-showPrefs")>=0)
+                    Graphics.UIDrawer.SetActiveMenu(Graphics.UIDrawer.MenuType.Preferences);
                 double ms=1000d/Stopwatch.Frequency;
                 File.WriteAllText(Path.Combine(Folder,reopen==0?"opening.csv":"reopen.csv"),
                     "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs\n"+
@@ -163,18 +178,21 @@ namespace DLS.Simulation
                 if(pins.Length>0) pins[0].Pin.PlayerInputState^=1;
                 inputIndex=next;
             }
-            if(OpeningOnly || stamp-phaseStart<Duration*Stopwatch.Frequency) return;
+            if(!PhaseComplete) return;
             project.description.Prefs_SimPaused=phase==3;
             project.description.Pace=phase==2 ? SimulationPace.Unlimited : SimulationPace.RealTime;
             project.description.Prefs_SimTargetStepsPerSecond=phase==0 ? 1000 : 20000;
         }
+
+        static bool PhaseComplete => !OpeningOnly && (!waitForPlan || ready) &&
+            stamp-(waitForPlan && phase==0 ? planReady : phaseStart)>=Duration*Stopwatch.Frequency;
 
         public static void Record()
         {
             if(finished) return;
             double elapsed=(stamp-phaseStart)/(double)Stopwatch.Frequency;
             double ms=1000d/Stopwatch.Frequency;
-            csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin}");
+            csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin},{restores},{restoreTime*ms:F4},{Graphics.PreferencesMenu.FramesPerSecond:F2}");
             previous=stamp;
             waiting=0;
             if(OpeningOnly && openingDone)
@@ -186,7 +204,7 @@ namespace DLS.Simulation
                 Application.Quit();
                 return;
             }
-            if(OpeningOnly || elapsed<Duration) return;
+            if(!PhaseComplete) return;
             csv.Flush();
             Debug.Log($"FRAME_TEST {Names[phase]} {Screen.width}x{Screen.height} frame={Time.frameCount} tick={tick}");
             phaseStart=stamp;

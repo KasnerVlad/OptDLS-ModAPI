@@ -53,6 +53,14 @@ namespace DLS.Simulation
                 File.WriteAllLines(folder+"/inputs.sha256", paths.Select(p=>BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(p))).Replace("-","").ToLowerInvariant()+" "+Path.GetFileName(p)));
             library.CacheDirectory=folder+"/cache";
             library.InvalidatePlans();
+            int costIndex=Array.IndexOf(args,"-divCost");
+            if(costIndex>=0)
+            {
+                LogicBlock.Adaptive=!args.Contains("-noAdaptive");
+                DivCost(args[costIndex+1],!args.Contains("-noEvents"));
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(orderIndex>=0)
             {
                 OrderProbe(args[orderIndex+1]);

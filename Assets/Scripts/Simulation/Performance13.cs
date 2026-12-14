@@ -11,6 +11,98 @@ namespace DLS.Simulation
 {
     public static partial class SimulationTests
     {
+        // Replay the same operands in fixed tick order. Time the actual
+        // native call separately from copying inputs and publishing views.
+        static void DivCost(string preset,bool events)
+        {
+            var bytes=File.ReadAllBytes(preset);
+            library.Compiler.UseImages=true;
+            Simulator.Model=PropagationModel.SimpleDLS;
+            Simulator.Reset(1);
+            Simulator.Pack=Simulator.Native=Simulator.Burst=true;
+            NativeLogic.Events=events;
+            var audio=new SimAudio();
+            var root=Simulator.BuildSimChip(library.GetChipDescription("32-bit DivF"),library);
+            Simulator.Prepare(root);
+            var plan=Simulator.Plan;
+            // Reorder the real graph first. Inspect several nested views
+            // without a full replay, then compare to the inspection path.
+            ulong VisibleHash(SimChip view)
+            {
+                ulong h=1;
+                foreach(var child in view.SubChips)
+                {
+                    foreach(var p in child.InputPins) h=PinHash(h,p);
+                    foreach(var p in child.OutputPins) h=PinHash(h,p);
+                }
+                return h;
+            }
+            var views=new List<SimChip>{root};
+            while(views.Count<10)
+            {
+                var child=views.Last().SubChips.FirstOrDefault(x=>!x.IsBuiltin);
+                if(child==null) break;
+                views.Add(child);
+            }
+            using(var check=new StreamWriter(folder+"/views.csv"))
+            {
+                check.WriteLine("tick,depth,hash");
+                for(int i=0;i<6;i++)
+                {
+                    for(int j=0;j<8;j++) root.InputPins[j].State=bytes[8*i+j];
+                    if(i==0) Simulator.RunSimulationStep(root,null,audio);
+                    else if(plan.CanBatch) Check(Simulator.RunBatch(root,null,audio,4)==4,"view batch size");
+                    else for(int step=0;step<4;step++) Simulator.RunSimulationStep(root,null,audio);
+                    foreach(var level in views) plan.RestoreVisible(level);
+                    var before=views.Select(VisibleHash).ToArray();
+                    Simulator.RestoreViews();
+                    for(int j=0;j<views.Count;j++)
+                    {
+                        Check(before[j]==VisibleHash(views[j]),$"view mismatch tick={i} depth={j}");
+                        check.WriteLine($"{Simulator.simulationFrame},{j},{before[j]:x16}");
+                    }
+                }
+            }
+            using var log=new StreamWriter(folder+"/cost.csv"){AutoFlush=true};
+            log.WriteLine("events,ops,load,rep,ticks,wall_ms,input_ms,kernel_ms,view_ms,calls,ranks,code,groups,lanes,hash");
+            double ms=1000d/Stopwatch.Frequency;
+            foreach(string load in new[]{"random","max","oneBit","idle"})
+            for(int rep=-1;rep<3;rep++)
+            {
+                ulong hash=1;
+                LogicBlock.Calls=LogicBlock.InputTime=LogicBlock.KernelTime=0;
+                LogicBlock.Ranks=LogicBlock.Lanes=LogicBlock.Instructions=LogicBlock.GroupCount=0;
+                LogicBlock.CollectCost=true;
+                long total=0,view=0;
+                const int count=128;
+                for(int i=0;i<count;i++)
+                {
+                    bool reset=(i&1)!=0 || load=="idle";
+                    uint a=reset?0:load=="max"?uint.MaxValue:BitConverter.ToUInt32(bytes,i*4);
+                    uint b=reset?0:load=="max"?1u:BitConverter.ToUInt32(bytes,i*4+4);
+                    if(load=="oneBit") { a=reset?0u:1u; b=1u; }
+                    for(int j=0;j<4;j++)
+                    {
+                        root.InputPins[j].State=(byte)(a>>(24-8*j));
+                        root.InputPins[4+j].State=(byte)(b>>(24-8*j));
+                    }
+                    long start=Stopwatch.GetTimestamp();
+                    Simulator.RunSimulationStep(root,null,audio);
+                    long mid=Stopwatch.GetTimestamp();
+                    plan.RestoreVisible(root);
+                    long end=Stopwatch.GetTimestamp();
+                    total+=mid-start;
+                    view+=end-mid;
+                    foreach(var p in root.OutputPins) hash=unchecked(hash*1099511628211UL^p.State);
+                    hash^=Simulator.Pcg;
+                }
+                LogicBlock.CollectCost=false;
+                if(rep>=0) log.WriteLine($"{events},{plan.Count},{load},{rep},{count},{total*ms:F5},{LogicBlock.InputTime*ms:F5},{LogicBlock.KernelTime*ms:F5},{view*ms:F5},{LogicBlock.Calls},{LogicBlock.Ranks},{LogicBlock.Instructions},{LogicBlock.GroupCount},{LogicBlock.Lanes},{hash:x16}");
+            }
+            Simulator.Reset();
+            NativeLogic.Events=true;
+        }
+
         // Time whole windows so that timestamp reads don't dominate a tiny tick.
         static void SmallBlocks13()
         {

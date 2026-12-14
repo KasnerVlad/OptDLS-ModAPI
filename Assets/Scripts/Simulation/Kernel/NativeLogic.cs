@@ -113,13 +113,24 @@ namespace DLS.Kernel
             }
         }
 
-        public void Run(bool burst)
+        // A dense pass writes every destination, so no old notification may
+        // survive the transition back to sparse execution. Packed groups have
+        // separate lane state and keep their existing scheduler.
+        Frontier ForExecution(bool scan)
+        {
+            if(!scan || !tree.IsCreated || groups.IsCreated) return Bind();
+            UnsafeUtility.MemClear(tree.GetUnsafePtr(),(long)tree.Length*sizeof(ulong));
+            return default;
+        }
+
+        public void Run(bool burst) => Run(burst,false);
+        public void Run(bool burst,bool scan)
         {
             if(!slots.IsCreated) throw new ObjectDisposedException(nameof(NativeLogic));
             var ops=(Instruction*)code.GetUnsafeReadOnlyPtr();
             var state=(uint*)slots.GetUnsafePtr();
             var words=groups.IsCreated ? (PackedWord*)groups.GetUnsafePtr() : null;
-            var frontier=Bind();
+            var frontier=ForExecution(scan);
             if(burst) BurstExecuted=Dispatch(ops,count,state,words,&frontier)!=0;
             else { Evaluate(ops,count,state,words,&frontier); BurstExecuted=false; }
             LastRanks=frontier.Ranks;

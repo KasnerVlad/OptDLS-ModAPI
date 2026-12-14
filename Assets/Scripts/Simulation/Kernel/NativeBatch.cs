@@ -19,13 +19,17 @@ namespace DLS.Kernel
         public bool CanBatch => tree.IsCreated;
 
         public int RunTicks(bool burst,int limit,int[] table,ref int i,ref int j,ref int requests,out uint last)
+            => RunTicks(burst,limit,table,ref i,ref j,ref requests,out last,false);
+
+        public int RunTicks(bool burst,int limit,int[] table,ref int i,ref int j,ref int requests,out uint last,bool scan)
         {
             if(!CanBatch || table.Length!=56 || i<0 || i>55 || j<0 || j>55 || limit<1 || limit>256)
                 throw new ArgumentException();
             var ops=(Instruction*)code.GetUnsafeReadOnlyPtr();
             var state=(uint*)slots.GetUnsafePtr();
             var words=groups.IsCreated ? (PackedWord*)groups.GetUnsafePtr() : null;
-            var frontier=Bind();
+            var frontier=ForExecution(scan);
+            if(frontier.Depth==0) frontier.ScanLength=count;
             fixed(int* random=table)
             fixed(int* stop=&requests)
             {
@@ -63,7 +67,8 @@ namespace DLS.Kernel
                 if(x<0) x+=int.MaxValue;
                 batch->Random[batch->I]=x;
                 batch->Last=(uint)x;
-                RunEvents(ops,state,words,queue);
+                if(queue->Depth>0) RunEvents(ops,state,words,queue);
+                else if(batch->Done==0) Evaluate(ops,queue->ScanLength,state,words,queue);
                 batch->Done++;
             } while(batch->Done<batch->Limit && Volatile.Read(ref batch->Stop[0])==0);
         }

@@ -24,7 +24,7 @@ namespace DLS.Kernel
         struct Frontier
         {
             public int* Starts,Levels;
-            public int Depth,Ranks,Lanes;
+            public int Depth,Ranks,Lanes,ScanLength;
             public Route* Routes;
             public ulong* Tree;
 

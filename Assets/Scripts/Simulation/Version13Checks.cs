@@ -37,7 +37,10 @@ namespace DLS.Simulation
                 {
                     root.InputPins[i].State=1;
                     Simulator.RunSimulationStep(root,Empty,audio);
+                    Simulator.Plan.RestoreVisible(root);
+                    ulong published=Digest(root,1);
                     Simulator.RestoreViews();
+                    Check(published==Digest(root,1),"visible native pins "+phase+" tick "+i);
                     hash=Digest(root,hash);
                 }
                 if(phase=="cold") reference=hash;

@@ -1,0 +1,11 @@
+version,phase,pairs,seconds,tps,reference,mismatches_reference,mismatches_math
+original,1,24,22.35986,2.1467,original,0,0
+original,2,24,23.59197,2.03459,original,0,13
+v1,1,24,0.06266,766.05361,original,0,0
+v1,2,24,0.05567,862.19904,original,13,12
+v1.1,1,24,0.06685,718.07162,original,0,0
+v1.1,2,24,0.07264,660.75111,original,12,7
+v1.2,1,24,0.2116,226.84235,original,0,0
+v1.2,2,24,0.20349,235.88139,original,7,14
+v1.3,1,24,0.2375,202.10586,original,0,0
+v1.3,2,24,0.20279,236.7025,original,13,12

@@ -1,6 +1,10 @@
 # Проверка симуляции OptDLS
 
-**v1.3** — [отчёт об испытаниях и ограничения](v1.3-release.ru.md), [техническое задание](../docs/Simulation-Technical-Spec-v1.3.ru.md). Метод `SimulationBuild.Release` теперь собирает обычный Player в `Builds/v1.3`.
+**v1.4** — [техническое задание](../docs/Simulation-Technical-Spec-v1.4.ru.md) и [стресс-тест DivF от оригинала до v1.3](V14-DivF/report.ru.md).
+
+**v1.3.1** — [исправление просадки FPS, проверка счётчика и профилирование DivF](v1.3.1.ru.md). Метод `SimulationBuild.Release` создаёт обычный Player в `Builds/v1.3.1`.
+
+**v1.3** — [отчёт об испытаниях и ограничения](v1.3-release.ru.md), [техническое задание](../docs/Simulation-Technical-Spec-v1.3.ru.md). Сохранённая сборка находится в `Builds/v1.3`.
 
 **Продолжение v1.2 в dev** — [отмена подготовки и ввод при открытии](v1.2-interaction.ru.md). Оставшиеся задачи перечислены в [ТЗ v1.3](../docs/Simulation-Technical-Spec-v1.3.ru.md).
 

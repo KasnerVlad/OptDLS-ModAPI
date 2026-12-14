@@ -31,6 +31,7 @@ namespace DLS.Game
 
 		public static void Update()
 		{
+			PreferencesMenu.SampleFrames();
 			var project = ActiveProject;
 			if (project == null || UIDrawer.ActiveMenu == UIDrawer.MenuType.MainMenu)
 			{

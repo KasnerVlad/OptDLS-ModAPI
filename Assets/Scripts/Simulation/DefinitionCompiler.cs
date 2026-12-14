@@ -15,6 +15,7 @@ namespace DLS.Simulation
         internal int Depth=1;
         internal int[] OutputDrivers;
         internal LogicBlock.Recipe Recipe;
+        internal int[] ViewOffsets;
         internal ProgramImage Image;
         internal LogicExtension Extension;
         internal bool Pure, Route, BinarySafe, Cyclic, Interactive;
@@ -156,14 +157,15 @@ namespace DLS.Simulation
     // No readiness counters, clock, RNG, or calls into the live simulator's scheduler.
     internal sealed class PureProgram
     {
+        internal static bool LowerBasic(Definition d) => d.BinarySafe && d.Table?.outputBits==1 &&
+            d.Table.directOp is "AND" or "OR" or "XOR" or "NOT" or "NAND";
         internal readonly (SimChip chip, SimPin[] send)[] Code;
         public PureProgram(SimChip root,bool lowerBasic=false)
         {
             var list = new List<(SimChip,SimPin[])>();
             void Emit(SimChip c)
             {
-                bool basic=lowerBasic && c!=root && c.Template.BinarySafe && c.Template.Table?.outputBits==1 &&
-                    c.Template.Table.directOp is "AND" or "OR" or "XOR" or "NOT" or "NAND";
+                bool basic=lowerBasic && c!=root && LowerBasic(c.Template);
                 if (c.IsBuiltin || basic) list.Add((c,c.OutputPins));
                 else
                 {

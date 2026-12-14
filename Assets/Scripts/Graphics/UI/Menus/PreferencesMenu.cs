@@ -78,6 +78,24 @@ namespace DLS.Graphics
 		static ProjectDescription originalProjectDesc;
 		static string currentSimSpeedString = string.Empty;
 		static Color currentSimSpeedStringColour;
+		static double fpsStart;
+		static int firstRendered = -1;
+		internal static double FramesPerSecond { get; private set; }
+		static double displayedFps = -1;
+		static string fpsLabel = "…";
+
+		internal static void SampleFrames()
+		{
+			double now = Time.realtimeSinceStartupAsDouble;
+			int rendered = Time.renderedFrameCount;
+			if (firstRendered >= 0 && rendered >= firstRendered && now >= fpsStart)
+			{
+				if (now - fpsStart < 0.5) return;
+				FramesPerSecond = (rendered - firstRendered) / (now - fpsStart);
+			}
+			firstRendered = rendered;
+			fpsStart = now;
+		}
 
 
 		public static void DrawMenu(Project project)
@@ -130,6 +148,16 @@ namespace DLS.Graphics
 				Vector2 tickLabelRight = MenuHelper.DrawLabelSectionOfLabelInputPair(labelPosCurr, entrySize, "Current TPS", labelCol * 0.75f, true);
 				UI.DrawPanel(tickLabelRight, settingFieldSize, new Color(0.18f, 0.18f, 0.18f), Anchor.CentreRight);
 				UI.DrawText(currentSimSpeedString, theme.FontBold, theme.FontSizeRegular, tickLabelRight + new Vector2(inputTextPad - settingFieldSize.x, 0), Anchor.TextCentreLeft, currentSimSpeedStringColour);
+
+				AddSpacing();
+				if (displayedFps != FramesPerSecond)
+				{
+					displayedFps = FramesPerSecond;
+					fpsLabel = $"{displayedFps:F1}";
+				}
+				Vector2 fpsRight = MenuHelper.DrawLabelSectionOfLabelInputPair(labelPosCurr, entrySize, "Current FPS", labelCol * 0.75f, true);
+				UI.DrawPanel(fpsRight, settingFieldSize, new Color(0.18f, 0.18f, 0.18f), Anchor.CentreRight);
+				UI.DrawText(fpsLabel, theme.FontBold, theme.FontSizeRegular, fpsRight + new Vector2(inputTextPad - settingFieldSize.x, 0), Anchor.TextCentreLeft, labelCol);
 
 				// Draw cancel/confirm buttons
 				AddSpacing();

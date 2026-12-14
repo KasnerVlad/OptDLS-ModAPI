@@ -1,0 +1,1 @@
+6000.3.22f1 AMD Ryzen 7 7700X 8-Core Processor  NVIDIA GeForce RTX 3060 Direct3D11 1280x720 frequency=10000000 load_return=0.321675 peak_working_set=0

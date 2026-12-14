@@ -46,7 +46,9 @@ def summarize(folder):
                     raise ValueError("Displayed tick went backwards")
                 tick_updates += step > 0
                 pin_changes += record["first_pin"] != records[i-1]["first_pin"]
-            if phase != "Paused" and (not tick_updates or not pin_changes):
+            config = folder / "stimulus.txt"
+            idle = config.exists() and "inputHz=0" in config.read_text().splitlines()
+            if phase != "Paused" and (not tick_updates or (not idle and not pin_changes)):
                 raise ValueError(f"{phase} unresponsive input or publication")
             changes = [tick_updates, pin_changes]
         rows.append([phase, len(records), rendered, elapsed,

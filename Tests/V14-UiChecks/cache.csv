@@ -1,0 +1,7 @@
+phase,ms,lut_hits,lut_builds,compiled_hits,bytes
+cold,48.1818,0,4,0,21951
+warm,13.4210,4,0,4,21951
+damaged,10.1790,3,1,3,21951
+version,10.6943,3,1,4,21951
+index,7.7030,4,0,3,21951
+unwritable,5.7089,0,4,0,0
