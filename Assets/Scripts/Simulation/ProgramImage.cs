@@ -2,16 +2,18 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
+using DLS.Kernel;
 
 namespace DLS.Simulation
 {
     // Portable linked definition image. Only data and local indices are
-    // persisted. Native instructions are always rebuilt from verified sources.
-    internal sealed class ProgramImage
+    // persisted. No instance state or pointers are part of the image.
+    internal sealed partial class ProgramImage
     {
-        const int Format=1, Limit=32*1024*1024;
+        const int Format=2, Limit=32*1024*1024;
         readonly string path;
         readonly Definition def;
+        internal string LayoutPath => Path.ChangeExtension(path,"layout");
         internal static int Hits;
         internal ProgramImage(string directory,Definition def)
         {
@@ -22,7 +24,7 @@ namespace DLS.Simulation
         static bool Recoverable(Exception e) => e is IOException or UnauthorizedAccessException or
             ArgumentException or OverflowException or NotSupportedException or FormatException;
 
-        internal bool TryLoad()
+        internal bool TryLoad(Action checkpoint=null)
         {
             if(!File.Exists(path)) return false;
             try
@@ -34,6 +36,7 @@ namespace DLS.Simulation
                 using var sha=SHA256.Create();
                 if(!hash.SequenceEqual(sha.ComputeHash(body))) return false;
                 using var data=new BinaryReader(new MemoryStream(body,false));
+                checkpoint?.Invoke();
                 if(data.ReadInt32()!=0x534c444f || data.ReadInt32()!=Format ||
                    data.ReadInt32()!=ArtifactCache.Rules || data.ReadString()!=def.Hash) return false;
                 // The source compiler has validated all port addresses, widths,
@@ -49,7 +52,11 @@ namespace DLS.Simulation
                 var order=Verify(def.Order);
                 Verify(def.Components);
                 Verify(def.Levels);
-                foreach(var p in def.Ports) Verify(p);
+                for(int i=0;i<def.Ports.Length;i++)
+                {
+                    if((i&1023)==0) checkpoint?.Invoke();
+                    Verify(def.Ports[i]);
+                }
                 var routes=new int[def.Routes.Length][];
                 for(int i=0;i<routes.Length;i++) routes[i]=Verify(def.Routes[i]);
                 TruthTable t=null;
@@ -93,7 +100,9 @@ namespace DLS.Simulation
                         }
                     }
                 }
+                var recipe=data.ReadBoolean()?ReadRecipe(data,checkpoint):null;
                 if(data.BaseStream.Position!=data.BaseStream.Length) return false;
+                def.Recipe=recipe;
                 def.Table=t;
                 def.Order=order;
                 def.Routes=routes;
@@ -101,6 +110,48 @@ namespace DLS.Simulation
                 return true;
             }
             catch(Exception e) when(Recoverable(e) || e is InvalidDataException) { return false; }
+        }
+
+        LogicBlock.Recipe ReadRecipe(BinaryReader reader,Action checkpoint)
+        {
+            int size=reader.ReadInt32(), groups=reader.ReadInt32(), count=reader.ReadInt32();
+            int first=checked(3+def.Source.InputPins.Length);
+            if(!def.Pure || def.Route || groups<0 || count<0 || count>1000000 || groups>count/3 ||
+               size!=checked(first+count-groups) ||
+               21L*count+4L*def.Source.OutputPins.Length!=reader.BaseStream.Length-reader.BaseStream.Position)
+                throw new InvalidDataException("Invalid instruction section");
+            var code=new Instruction[count];
+            int slot=first,word=0,remaining=0,groupStart=0;
+            for(int i=0;i<count;i++)
+            {
+                if((i&1023)==0) checkpoint?.Invoke();
+                var op=new Instruction { Kind=(Logic)reader.ReadByte(), A=reader.ReadInt32(), B=reader.ReadInt32(),
+                    Dest=reader.ReadInt32(), Shift=reader.ReadInt32(), Mask=reader.ReadUInt32() };
+                if(op.Kind==Logic.Packed)
+                {
+                    if(remaining!=0 || op.A!=word++ || op.B<2 || op.B>64 || op.B>=count-i ||
+                       op.Shift>op.A || op.Shift < -slot || (int)op.Mask>op.A || (int)op.Mask < -slot)
+                        throw new InvalidDataException("Invalid packed header");
+                    remaining=op.B;
+                    groupStart=slot;
+                }
+                else
+                {
+                    int available=remaining>0?groupStart:slot;
+                    if(op.Kind>Logic.OrShift || (uint)op.A>=available || (uint)op.B>=available ||
+                       op.Dest!=slot++ || (uint)op.Shift>31 ||
+                       remaining>0 && (op.Kind>Logic.Xor || slot>groupStart+1 && op.Kind!=code[i-1].Kind))
+                        throw new InvalidDataException("Invalid instruction");
+                    if(remaining>0) remaining--;
+                }
+                code[i]=op;
+            }
+            if(remaining!=0 || word!=groups || slot!=size) throw new InvalidDataException();
+            var outputs=new int[def.Source.OutputPins.Length];
+            for(int i=0;i<outputs.Length;i++)
+                if((uint)(outputs[i]=reader.ReadInt32())>=size) throw new InvalidDataException("Output slot");
+            return new LogicBlock.Recipe { Size=size, Groups=groups, Code=code, Outputs=outputs,
+                Options=(Simulator.Pack,Simulator.Burst,LogicBlock.Simplify,LogicBlock.Fold,LogicBlock.Cse) };
         }
 
         internal void Save()
@@ -135,6 +186,21 @@ namespace DLS.Simulation
                     writer.Write(t.directOp??"");
                     if(t.startupEvents!=null)
                         foreach(var row in t.startupEvents) foreach(uint value in row) writer.Write(value);
+                }
+                var recipe=def.Recipe;
+                writer.Write(recipe!=null);
+                if(recipe!=null)
+                {
+                    writer.Write(recipe.Size);
+                    writer.Write(recipe.Groups);
+                    writer.Write(recipe.Code.Length);
+                    foreach(var op in recipe.Code)
+                    {
+                        writer.Write((byte)op.Kind);
+                        writer.Write(op.A); writer.Write(op.B); writer.Write(op.Dest);
+                        writer.Write(op.Shift); writer.Write(op.Mask);
+                    }
+                    foreach(int slot in recipe.Outputs) writer.Write(slot);
                 }
                 writer.Flush();
                 if(body.Length>Limit-32) return;

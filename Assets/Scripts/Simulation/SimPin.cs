@@ -7,21 +7,15 @@ namespace DLS.Simulation
 		public readonly int ID;
 		public readonly SimChip parentChip;
 		public readonly bool isInput;
-		uint value;
+		// ABI 1 uses ldfld/stfld/ldflda. ABI 2 binaries call get_State().
+		// Both entry points refer to the very same writable storage.
+		public const int StateAbi = 3;
+		public uint State;
+		[UnityEngine.Scripting.Preserve]
+		public ref uint get_State() => ref State;
 		internal SimPin Driver;
-		public ref uint State
-		{
-			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
-			get
-			{
-				if(Driver!=null) return ref Driver.value;
-				return ref value;
-			}
-		}
 		internal void Detach()
 		{
-			if(Driver==null) return;
-			value=Driver.value;
 			Driver=null;
 		}
 

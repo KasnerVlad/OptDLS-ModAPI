@@ -14,6 +14,7 @@ namespace DLS.Game
 
 		// Install before starting the project. The numeric type is provided by
 		// the extension, never inferred from a chip name or its wiring.
+		[UnityEngine.Scripting.Preserve]
 		public void RegisterLogic(ChipType type, LogicExtension extension)
 		{
 			if (System.Enum.IsDefined(typeof(ChipType),type)) throw new System.ArgumentException("Reserved chip type");

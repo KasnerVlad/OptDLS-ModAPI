@@ -15,6 +15,7 @@ namespace DLS.Simulation
         internal int Depth=1;
         internal int[] OutputDrivers;
         internal LogicBlock.Recipe Recipe;
+        internal ProgramImage Image;
         internal LogicExtension Extension;
         internal bool Pure, Route, BinarySafe, Cyclic, Interactive;
         internal int[] Order, Levels, Components;
@@ -226,12 +227,14 @@ namespace DLS.Simulation
                 var def = new Definition { Source=d,Interactive=UseImages };
                 def.Children = d.SubChips.Select(x=>Compile(library.GetChipDescription(x.Name),true,checkpoint)).ToArray();
                 checkpoint?.Invoke();
-                def.Hash = ArtifactCache.Graph(d,def.Children,out string source);
+                def.Hash = UseImages ? ArtifactCache.ProgramKey(d,def.Children,out string source)
+                                     : ArtifactCache.Graph(d,def.Children,out source);
                 if (d.ChipType != ChipType.Custom)
                 {
                     def.Extension=library.Extension(d.ChipType);
                     if(def.Extension is { } ext)
-                        def.Hash=ArtifactCache.Hash(new { def.Hash, ext.ImplementationVersion,ext.ContractVersion,ext.Effects });
+                        def.Hash=ArtifactCache.Hash(new { def.Hash, ext.ImplementationVersion,ext.ContractVersion,
+                            ext.Effects,ext.Contract,SimPin.StateAbi });
                     def.Route = IsRoute(d.ChipType);
                     def.Pure = def.Route || d.ChipType is ChipType.Nand or ChipType.TriStateBuffer;
                     def.BinarySafe = d.ChipType == ChipType.Nand;
@@ -240,11 +243,12 @@ namespace DLS.Simulation
                 else
                 {
                     def.Depth=1+def.Children.Select(c=>c.Depth).DefaultIfEmpty().Max();
-                    Analyze(def,checkpoint);
-                    checkpoint?.Invoke();
                     bool saved = persist && library.TryGetChipDescription(d.Name ?? "",out var original) && original==d;
                     var image=UseImages && saved && library.CacheDirectory!=null ? new ProgramImage(library.CacheDirectory,def) : null;
-                    bool loaded=image?.TryLoad()==true;
+                    def.Image=image;
+                    Analyze(def,checkpoint);
+                    checkpoint?.Invoke();
+                    bool loaded=image?.TryLoad(checkpoint)==true;
                     if(loaded && def.Table?.directOp!=null) def.Delay=def.History=1;
                     if (!loaded && def.Pure && !def.Route && d.InputPins.Sum(p=>(int)p.BitCount)<=16 && d.OutputPins.Length>0)
                     {
@@ -268,7 +272,7 @@ namespace DLS.Simulation
                         def.SourceHash=source;
                         if(!loaded)
                         {
-                            cache.Link(def,source);
+                            if(image==null) cache.Link(def,source);
                             image?.Save();
                         }
                     }
@@ -373,7 +377,8 @@ namespace DLS.Simulation
                 }
             }
             def.Cyclic=order.Count!=n;
-            def.Components=def.Cyclic ? Components(edges) : Enumerable.Range(0,n).ToArray();
+            def.Components=def.Cyclic ? def.Image?.BindComponents(edges,null,checkpoint)??Components(edges)
+                                      : Enumerable.Range(0,n).ToArray();
             def.Pure=pure && !def.Cyclic;
             def.Route=def.Pure && def.Children.All(c=>c.Route);
             def.BinarySafe=def.Pure && def.Children.All(c=>c.BinarySafe) && !d.Wires.Any(w=>nodes[w.SourcePinAddress.PinOwnerID]<0 && nodes[w.TargetPinAddress.PinOwnerID]<0);
@@ -389,7 +394,7 @@ namespace DLS.Simulation
         }
 
         // Kosaraju on local instance indices. Ignore the external output sentinel.
-        internal static int[] Components(List<int>[] edges)
+        internal static int[] Components(List<int>[] edges,int[] topo=null)
         {
             int n=edges.Length;
             var incoming=Enumerable.Range(0,n).Select(_=>new List<int>()).ToArray();
@@ -411,9 +416,12 @@ namespace DLS.Simulation
                 }
             }
             var component=Enumerable.Repeat(-1,n).ToArray();
+            int index=0;
             while(order.Count>0)
             {
                 int root=order.Pop();
+                if(component[root]>=0) continue;
+                if(topo!=null) topo[root]=index++;
                 work.Push(root);
                 while(work.Count>0)
                 {

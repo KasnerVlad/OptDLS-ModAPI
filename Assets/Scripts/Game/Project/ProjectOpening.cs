@@ -104,7 +104,7 @@ namespace DLS.Game
                 BindMs=watch.Elapsed.TotalMilliseconds;
                 watch.Restart();
 #endif
-                candidate=new EventPlan(root,request.Model==PropagationModel.Snapshot);
+                candidate=new EventPlan(root,request.Model==PropagationModel.Snapshot,CheckCurrent);
 #if SIM_TEST || UNITY_EDITOR
                 PlanMs=watch.Elapsed.TotalMilliseconds;
 #endif

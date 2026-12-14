@@ -4,6 +4,11 @@
     <type fullname="&lt;&gt;f__AnonymousType*" preserve="all" />
     <type fullname="DLS.Simulation.TruthTable" preserve="all" />
     <type fullname="DLS.Simulation.SimulationRandom" preserve="all" />
+    <type fullname="DLS.Simulation.SimPin" preserve="all" />
+    <type fullname="DLS.Simulation.LogicContract" preserve="all" />
+    <type fullname="DLS.Simulation.LogicExtension" preserve="all" />
+    <type fullname="DLS.Simulation.LogicEffects" preserve="all" />
+    <type fullname="DLS.Simulation.LogicZPolicy" preserve="all" />
   </assembly>
   <assembly fullname="DLS.Kernel">
     <type fullname="DLS.Kernel.Tree64Layout" preserve="all" />

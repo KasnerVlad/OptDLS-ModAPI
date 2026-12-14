@@ -1,0 +1,12 @@
+model,chip,baseline,paired_tps_pct,paired_p95_pct,option,controls_tps_pct,sparse_tps_pct,deadline_tps_pct,worst_p95_pct,assessment
+SimpleDLS,ADDER-8,final-pre,-9.16,0.0,noShare,-3.19,-1.09,-2.75,10.33,no_consistent_win
+SimpleDLS,D-LATCH,final-pre,-12.2,0.0,noNative,4.53,-3.07,0.01,9.32,no_consistent_win
+SimpleDLS,FLIP-FLOP,final-pre,-33.76,0.0,noConflicts,-5.57,-8.68,-0.59,14.08,no_consistent_win
+SimpleDLS,FLIP-FLOP,final-stable,-12.84,-20.0,noConflicts,-5.57,-8.68,-0.59,14.08,no_consistent_win
+SimpleDLS,TOGGLE,final-pre,-18.23,0.0,noConflicts,10.09,5.58,0.35,8.19,no_consistent_win
+SimpleDLS,MEM-256,final-pre,-5.31,1.2,noEvents,-0.35,4.0,4.64,-0.69,no_consistent_win
+Snapshot,D-LATCH,final-pre,-20.69,50.0,noShare,-0.77,-0.54,7.85,-1.28,no_consistent_win
+Snapshot,FLIP-FLOP,final-pre,-20.16,0.0,noShare,18.37,2.76,6.64,-10.19,no_consistent_win
+Snapshot,TOGGLE,final-pre,-19.1,0.0,noNative,-1.81,11.67,-0.04,5.27,no_consistent_win
+Snapshot,MEM-256,final-pre,-14.45,19.7,noNative,0.22,2.18,0.24,0.55,no_consistent_win
+Snapshot,WIP2,final-pre,-8.71,13.33,noEvents,-0.08,-1.18,1.52,5.27,no_consistent_win

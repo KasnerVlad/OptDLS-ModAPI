@@ -1,0 +1,10 @@
+Cancelled child compilation and LUT after 64 rows, retried 4096 rows OK
+Shared slots 4, conflict deliveries 10, components 5
+C# and Burst full circuit batches, synchronous stop and RNG state OK
+Unknown extension contract ran every tick in both models
+Lazy LUT expansion matches full instance order, pins and RAM at ticks 103-201
+Binary image warm reload and truncated file recovery OK
+Unavailable cache directory preserved source logic and blocking file
+Rewire while loading discarded one obsolete plan, preserved input and executed one queued step
+Reused a compiled graph with isolated pins and invalidated it on library change
+Switching the opening root discarded the old plan, 17 requests and one step

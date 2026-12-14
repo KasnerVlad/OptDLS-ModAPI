@@ -73,6 +73,16 @@ namespace DLS.Simulation
 		{
 			long start = Stopwatch.GetTimestamp();
 			int done = 0;
+			if(inputs==null && count>1 && !needsOrderPass && !ForceFull && !DenseReference &&
+			   IsPrepared(root) && Plan?.Mixed!=null && audio.Idle && simulationFrame<long.MaxValue)
+			{
+				int limit=(int)Math.Min(Math.Min(count,256),long.MaxValue-simulationFrame);
+				audioState=audio;
+				NoteHash=0;
+				done=Plan.RunMixed(limit,ref synchronousRequests,start);
+				UpdateAudioState();
+				return done;
+			}
 			if (inputs==null && count>1 && !needsOrderPass && !ForceFull && !DenseReference &&
 				IsPrepared(root) && Plan?.CanBatch==true && audio.Idle && simulationFrame<long.MaxValue)
 			{
@@ -98,10 +108,13 @@ namespace DLS.Simulation
 				// Yield only at a completed logical tick. The caller debits
 				// exactly 'done', including in deterministic mode.
 				if (System.Threading.Volatile.Read(ref synchronousRequests) != 0 ||
-					Stopwatch.GetTimestamp()-start >= Stopwatch.Frequency/500) break;
+					BatchTimeExpired(start)) break;
 			}
 			return done;
 		}
+
+		internal static bool BatchTimeExpired(long start) =>
+			Stopwatch.GetTimestamp()-start >= Stopwatch.Frequency/500;
 
 		static readonly Stopwatch stopwatch = Stopwatch.StartNew();
 		public static int stepsPerClockTransition;
@@ -720,6 +733,15 @@ namespace DLS.Simulation
 						continue;
 					}
 					needsOrderPass = true;
+					if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
+					   IsPrepared(cmd.modifyTarget) && Plan!=null &&
+					   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,
+					       cmd.type==SimModifyCommand.ModificationType.AddConnection))
+					{
+						cmd.modifyTarget.Template=null;
+						cmd.modifyTarget.Region=null;
+						continue;
+					}
 					dirty=true;
 					cmd.modifyTarget.Template = null;
 					cmd.modifyTarget.Region = null;

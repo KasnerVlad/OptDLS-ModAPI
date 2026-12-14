@@ -27,6 +27,7 @@ namespace DLS.Simulation
         bool pending;
         internal static string Profile;
         internal static bool RanBurst;
+        internal static int Generated, Restored;
         internal bool Packed => program.GroupCount>0;
         internal static bool Simplify=true,Fold=true,Cse=true;
 
@@ -39,6 +40,7 @@ namespace DLS.Simulation
             {
                 outputs=saved.Outputs;
                 program=new NativeLogic(saved.Code,saved.Size,saved.Groups);
+                Restored++;
                 program[0]=0xffff0000;
                 program[2]=1;
                 return;
@@ -130,6 +132,8 @@ namespace DLS.Simulation
             Instruction[] chosen=scalar;
             program=Simulator.Pack ? SelectProgram(scalar,size,inputs.Length,root.Template,out chosen) : new NativeLogic(scalar,size,0);
             root.Template.Recipe=new Recipe { Outputs=outputs,Code=chosen,Size=size,Groups=program.GroupCount,Options=options };
+            Generated+=chosen.Length;
+            root.Template.Image?.Save();
             program[0]=0xffff0000;
             program[2]=1;
         }

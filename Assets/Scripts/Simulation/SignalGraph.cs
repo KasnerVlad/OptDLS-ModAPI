@@ -12,7 +12,7 @@ namespace DLS.Simulation
         internal int Components,FeedbackEdges,SharedSlots,Deliveries,ReusedResolutions;
         bool bound;
 
-        void LinkSignals()
+        void LinkSignals(Action checkpoint)
         {
             var edges=new List<int>[code.Length];
             for(int i=0;i<edges.Length;i++) edges[i]=new List<int>();
@@ -20,6 +20,7 @@ namespace DLS.Simulation
             var seen=new HashSet<SimPin>();
             foreach(var op in code)
             {
+                if((op.Rank&1023)==0) checkpoint?.Invoke();
                 if(op.Boundary) continue;
                 foreach(var output in op.Write)
                 {
@@ -40,15 +41,30 @@ namespace DLS.Simulation
                     }
                 }
             }
-            var component=DefinitionCompiler.Components(edges);
+            var image=root.Template?.Image;
+            int[] layout=null;
+            if(image!=null)
+            {
+                layout=new int[code.Length];
+                for(int i=0;i<code.Length;i++)
+                {
+                    var o=code[i];
+                    layout[i]=unchecked((int)o.Chip.ChipType*397 ^ o.Chip.ID ^ (o.Boundary?1<<30:0) ^
+                        (o.Region!=null?1<<29:0) ^ (o.Native!=null?1<<28:0));
+                }
+            }
+            var component=image?.BindComponents(edges,layout,checkpoint)??DefinitionCompiler.Components(edges);
             for(int i=0;i<edges.Length;i++)
             {
-                Components=Math.Max(Components,component[i]+1);
+                code[i].GraphId=i;
+                if(component[i]==i) Components++;
                 foreach(int j in edges[i]) if(component[i]==component[j]) FeedbackEdges++;
             }
             // Never alias a delayed write, a resolver, a feedback edge or a
             // boundary whose delivery may be later than the producer's write.
             if(order!=null || !Simulator.ShareSignals) return;
+            if(LocalEnabled && code.Length>1 && code[0].Boundary)
+                Graph=new EditableGraph(edges,component,Components);
             foreach(var op in code)
             {
                 if(op.Boundary && op.Chip!=root) continue;

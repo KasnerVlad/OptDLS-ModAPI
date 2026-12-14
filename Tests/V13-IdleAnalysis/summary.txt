@@ -1,0 +1,10 @@
+﻿Verified inputs 174 children 220653 CLOCK 0
+Sources per target {2: 3, 3: 2, 5: 7, 6: 1, 13: 4, 14: 3, 15: 1}
+Targets 21 links 162 extra drivers 141
+Observed PCG steps Counter({141: 992})
+Ticks 11 to 1002 count 992
+ranks min 30610.0 median 30610.0 max 30610.0
+event_ops min 5.0 median 7.0 max 9.0
+links min 162.0 median 164.0 max 165.0
+us min 3.7 median 4.1 max 146.3
+Multi-driver routes / all links 99.06 % (counts, not time)

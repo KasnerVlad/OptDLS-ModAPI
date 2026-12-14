@@ -18,6 +18,7 @@ namespace DLS.Simulation
         static readonly string[] Args=Environment.GetCommandLineArgs();
         static readonly int Index=Array.IndexOf(Args,"-frameTest");
         static int realTimeSeconds=10;
+        static int inputRate=8;
         static int Duration => phase==0 ? 4 : phase==2 ? realTimeSeconds : 10;
         internal static bool Enabled => Index>=0;
         static string Folder => Path.GetFullPath(Args[Index+1]);
@@ -36,12 +37,15 @@ namespace DLS.Simulation
         static long accepted, echoed, prepared, stepTick;
         static uint requested;
         static bool openingDone;
+        static long chips,pinCount;
 
         public static void Open(AudioState audio)
         {
             CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
             int duration=Array.IndexOf(Args,"-frameRealTimeSeconds");
             if(duration>=0) realTimeSeconds=Math.Max(10,int.Parse(Args[duration+1]));
+            int rate=Array.IndexOf(Args,"-frameInputHz");
+            if(rate>=0) inputRate=Math.Max(1,Math.Min(120,int.Parse(Args[rate+1])));
             Application.runInBackground=true;
             Application.targetFrameRate=120;
             string source=Args[Index+2];
@@ -103,8 +107,10 @@ namespace DLS.Simulation
                 throw new InvalidOperationException("First step lost input or ran twice");
             double ms=1000d/Stopwatch.Frequency;
             File.WriteAllText(Path.Combine(Folder,reopen==0?"opening.csv":"reopen.csv"),
-                "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick\n"+
-                $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(prepared-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs},{(accepted-openStart)*ms:F3},{(echoed-accepted)*ms:F3},{(stamp-prepared)*ms:F3},{stepTick}\n");
+                "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick,sim_chips,sim_pins,graph_hits,graph_builds,generated_ops,restored_blocks\n"+
+                $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(prepared-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs},{(accepted-openStart)*ms:F3},{(echoed-accepted)*ms:F3},{(stamp-prepared)*ms:F3},{stepTick},{SimChip.Instances-chips},{SimChip.CreatedPins-pinCount},{ProgramImage.GraphHits},{ProgramImage.GraphBuilds},{LogicBlock.Generated},{LogicBlock.Restored}\n");
+            chips=SimChip.Instances;
+            pinCount=SimChip.CreatedPins;
             if(reopen!=0) { openingDone=true; return; }
             reopen++;
             loadingFrames=0;
@@ -150,7 +156,7 @@ namespace DLS.Simulation
             var inputs=project.ViewedChip.GetInputPins();
             firstPin=inputs.Length==0 ? 0 : inputs[0].Pin.State;
             if(published>tick) throw new InvalidOperationException("Partial publication");
-            int next=(int)((stamp-phaseStart)*8/Stopwatch.Frequency);
+            int next=(int)((stamp-phaseStart)*inputRate/Stopwatch.Frequency);
             if(phase>0 && next!=inputIndex)
             {
                 var pins=project.ViewedChip.GetInputPins();

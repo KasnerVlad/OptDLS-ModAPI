@@ -1,0 +1,1 @@
+﻿State=00ab00cb Assembly=D:\OptDLS-ModAPI\Tests\V13-ABI\scratch\DLS.dll

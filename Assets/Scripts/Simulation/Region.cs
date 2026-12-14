@@ -135,6 +135,14 @@ namespace DLS.Simulation
                 cursor=(cursor+1)%history.Length;
                 changes[cursor]=now;
                 for(int i=0;i<live.Length;i++) history[cursor][i]=chip.InputPins[i].State;
+                // The output is already in its final slot. Snapshot delivery
+                // still takes place in the caller's separate commit phase.
+                if(delay==1 && pending==null)
+                {
+                    if(chip.Closed) chip.EvaluateClosed();
+                    else if(!Simulator.UseTables || !table.Apply(chip,Simulator.Direct)) View.Run();
+                    return -1;
+                }
                 for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
                 if(chip.Closed) chip.EvaluateClosed();
                 else if(!Simulator.UseTables || !table.Apply(chip,Simulator.Direct)) View.Run();

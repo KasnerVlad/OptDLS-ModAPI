@@ -1,0 +1,24 @@
+T03/T18 8 combinations of simplify, constant folding and CSE, ternary pairs and disconnected input OK
+T12 AND 0 scalar 1% p50 47/33 p95 51/36 10% p50 43/60 p95 47/82 50% p50 61/219 p95 66/359 100% p50 101/331 p95 128/530
+T12 AND 1 scalar cached 1% p50 47/33 p95 51/36 10% p50 43/60 p95 47/82 50% p50 61/219 p95 66/359 100% p50 101/331 p95 128/530
+T12 OR 0 scalar 1% p50 40/34 p95 41/41 10% p50 44/57 p95 58/82 50% p50 61/192 p95 66/232 100% p50 78/340 p95 78/498
+T12 OR 1 scalar cached 1% p50 40/34 p95 41/41 10% p50 44/57 p95 58/82 50% p50 61/192 p95 66/232 100% p50 78/340 p95 78/498
+T12 XOR 0 scalar 1% p50 48/36 p95 51/39 10% p50 55/56 p95 64/82 50% p50 61/190 p95 84/224 100% p50 77/329 p95 78/416
+T12 XOR 1 scalar cached 1% p50 48/36 p95 51/39 10% p50 55/56 p95 64/82 50% p50 61/190 p95 84/224 100% p50 77/329 p95 78/416
+T12 NOT 0 scalar 1% p50 39/31 p95 41/34 10% p50 42/58 p95 47/97 50% p50 63/176 p95 94/264 100% p50 86/297 p95 109/331
+T12 NOT 1 scalar cached 1% p50 39/31 p95 41/34 10% p50 42/58 p95 47/97 50% p50 63/176 p95 94/264 100% p50 86/297 p95 109/331
+T12 NAND 0 scalar 1% p50 42/34 p95 44/39 10% p50 45/56 p95 49/79 50% p50 63/185 p95 76/216 100% p50 79/501 p95 79/753
+T12 NAND 1 scalar cached 1% p50 42/34 p95 44/39 10% p50 45/56 p95 49/79 50% p50 63/185 p95 76/216 100% p50 79/501 p95 79/753
+T02 two 8-bit inputs, all 65536 LUT rows OK
+T15 SimpleDLS fps=30 limit=1 all 1200 hashes OK, last=a726aa2c910ccc98
+T15 SimpleDLS fps=30 limit=256 all 1200 hashes OK, last=a726aa2c910ccc98
+T15 SimpleDLS fps=60 limit=1 all 1200 hashes OK, last=a726aa2c910ccc98
+T15 SimpleDLS fps=60 limit=256 all 1200 hashes OK, last=a726aa2c910ccc98
+T15 SimpleDLS fps=144 limit=1 all 1200 hashes OK, last=a726aa2c910ccc98
+T15 SimpleDLS fps=144 limit=256 all 1200 hashes OK, last=a726aa2c910ccc98
+T15 Snapshot fps=30 limit=1 all 1200 hashes OK, last=15bfe9ff5e96ba5a
+T15 Snapshot fps=30 limit=256 all 1200 hashes OK, last=15bfe9ff5e96ba5a
+T15 Snapshot fps=60 limit=1 all 1200 hashes OK, last=15bfe9ff5e96ba5a
+T15 Snapshot fps=60 limit=256 all 1200 hashes OK, last=15bfe9ff5e96ba5a
+T15 Snapshot fps=144 limit=1 all 1200 hashes OK, last=15bfe9ff5e96ba5a
+T15 Snapshot fps=144 limit=256 all 1200 hashes OK, last=15bfe9ff5e96ba5a

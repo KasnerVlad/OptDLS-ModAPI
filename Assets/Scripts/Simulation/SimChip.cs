@@ -7,6 +7,9 @@ namespace DLS.Simulation
 {
 	public class SimChip
 	{
+#if SIM_TEST || UNITY_EDITOR
+		internal static long Instances, CreatedPins;
+#endif
 		public readonly ChipType ChipType;
 		public readonly int ID;
 		internal Definition Template;
@@ -71,6 +74,10 @@ namespace DLS.Simulation
 
 		public SimChip(ChipDescription desc, int id, uint[] internalState, SimChip[] subChips, SimulationRandom random=null)
 		{
+#if SIM_TEST || UNITY_EDITOR
+			Instances++;
+			CreatedPins+=desc.InputPins.Length+desc.OutputPins.Length;
+#endif
 			SubChips = subChips;
 			foreach (var child in SubChips) child.CreationIndex = nextIndex++;
 			ID = id;

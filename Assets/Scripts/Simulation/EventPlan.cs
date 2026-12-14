@@ -16,7 +16,7 @@ namespace DLS.Simulation
             internal SimChip Chip;
             internal SimPin[] Read, Write;
             internal bool Stage, Boundary, DrawBefore, Pending;
-            internal int Rank, TimerId, Degree, Level;
+            internal int Rank, TimerId, Degree, Level, GraphId;
             internal Region Region;
             internal LogicBlock Native;
             internal SimPin Resolve;
@@ -29,12 +29,14 @@ namespace DLS.Simulation
         readonly SimChip root;
         readonly bool snapshot;
         Op[] code, spare;
-        readonly Op[] recurrent, clocks, buffer, keys, pulses;
+        Op[] recurrent;
+        readonly Op[] clocks, buffer, keys, pulses;
         readonly Calendar calendar;
         ulong lastKeys;
         readonly Region[] regions;
         readonly List<LogicBlock> native=new();
         readonly uint[] external;
+        readonly Op single;
         readonly List<Op> conflicts = new();
         int commitCount, period = -1;
         Tree64 current,next;
@@ -43,7 +45,7 @@ namespace DLS.Simulation
         public int Count => code.Length;
         internal bool OrderedExtension { get; private set; }
         public bool Packed => native.Any(block=>block.Packed);
-        public EventPlan(SimChip root, bool snapshot)
+        public EventPlan(SimChip root, bool snapshot,Action checkpoint=null)
         {
             this.root=root;
             this.snapshot=snapshot;
@@ -68,8 +70,10 @@ namespace DLS.Simulation
                     list.Add(p);
                 }
             }
+            int emitted=0;
             void Emit(SimChip c)
             {
+                if((emitted++&1023)==0) checkpoint?.Invoke();
                 pins.AddRange(c.InputPins);
                 pins.AddRange(c.OutputPins);
                 if(c!=root) foreach(var p in c.OutputPins) Send(p);
@@ -144,19 +148,28 @@ namespace DLS.Simulation
                 Op op=code[i];
                 op.TimerId=op.Rank=i;
                 var extension=op.Chip?.Template?.Extension;
-                op.RequiresTick=op.Chip?.ChipType==ChipType.Buzzer || extension?.NeedsTick==true;
-                if(extension?.Ordered==true) OrderedExtension=true;
+                op.RequiresTick=op.Chip?.ChipType==ChipType.Buzzer || extension?.NeedsTick(op.Chip)==true;
+                if(extension?.Ordered(op.Chip)==true) OrderedExtension=true;
                 if(timerRanks!=null) timerRanks[i]=i;
                 if(op.Resolve!=null) op.Resolve.Resolver=i;
                 else foreach(var p in op.Read) p.Consumer=i;
             }
-            if(!snapshot && Simulator.ShareSignals) LinkSignals();
+            try
+            {
+                if(!snapshot && Simulator.ShareSignals) LinkSignals(checkpoint);
+            }
+            catch { Dispose(); throw; }
             recurrent=code.Where(o=>o.RequiresTick || o.Write.Any(p=>p.DrivesConflict)).ToArray();
             keys=code.Where(o=>o.Chip?.ChipType==ChipType.Key).ToArray();
             pulses=code.Where(o=>o.Chip?.ChipType==ChipType.Pulse).ToArray();
             clocks=code.Where(o=>o.Chip?.ChipType==ChipType.Clock).ToArray();
             buffer=new Op[code.Length];
             external=new uint[root.InputPins.Length];
+            if(code.Length==1 && code[0].Chip==root &&
+               (code[0].Native!=null || code[0].Region!=null &&
+                (!snapshot || root.Template.Table.delayTicks==1 && root.Template.Table.outputDelays==null)))
+                single=code[0];
+            if(snapshot) BindMixed();
             var layout=new Tree64Layout(code.Length);
             try
             {
@@ -235,6 +248,7 @@ namespace DLS.Simulation
             current.MarkAll();
             calendar.Clear();
             BindSignals();
+            BindMixed();
         }
 
         internal bool CanBatch => !snapshot && code.Length==1 && code[0].Native?.CanBatch==true;
@@ -254,6 +268,25 @@ namespace DLS.Simulation
 
         public void Tick()
         {
+            if(single!=null)
+            {
+                bool changed=!current.Empty;
+                if(changed) current.Take(0);
+                for(int i=0;i<external.Length;i++)
+                {
+                    uint level=root.InputPins[i].State;
+                    changed|=external[i]!=level;
+                    external[i]=level;
+                }
+                if(changed)
+                {
+                    Executed++;
+                    Full++;
+                    if(single.Native!=null) single.Native.Evaluate();
+                    else single.Region.Evaluate();
+                }
+                return;
+            }
             if(Simulator.canDynamicReorderThisFrame) order?.Update();
             for(int i=0;i<external.Length;i++)
             {
@@ -350,7 +383,7 @@ namespace DLS.Simulation
         void Mark(int target,int source,bool publishing)
         {
             bool defer=snapshot ? publishing && code[target].Stage : target<=source;
-            if(!defer) code[target].DeliveryOnly=false;
+            if(!snapshot && recurrent.Length!=0 && !defer) code[target].DeliveryOnly=false;
             (defer ? next : current).Mark(target);
         }
 
@@ -359,7 +392,7 @@ namespace DLS.Simulation
             foreach(var pin in op.Write)
             {
                 if(!pin.DrivesConflict && pin.Sent && pin.SentValue==pin.State) continue;
-                bool changed=!pin.Sent || pin.SentValue!=pin.State;
+                bool changed=!pin.DrivesConflict || !pin.Sent || pin.SentValue!=pin.State;
                 pin.Sent=true;
                 pin.SentValue=pin.State;
                 foreach(var p in pin.ConnectedTargetPins)
@@ -367,7 +400,13 @@ namespace DLS.Simulation
                     Links++;
                     if(p.Driver!=null)
                     {
-                        if(changed) Mark(p.Consumer,op.Rank,false);
+                        // A linked input has a fixed author. Keep its ABI field
+                        // coherent on delivery, without touching metadata.
+                        if(changed)
+                        {
+                            p.State=pin.State;
+                            Mark(p.Consumer,op.Rank,false);
+                        }
                     }
                     else if(p.numInputConnections>1)
                     {

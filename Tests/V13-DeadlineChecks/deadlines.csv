@@ -1,0 +1,5 @@
+model,burst,ticks,callbacks,output
+SimpleDLS,False,1,1,0
+SimpleDLS,True,1,1,0
+Snapshot,False,1,1,0
+Snapshot,True,1,1,0

@@ -1,0 +1,9 @@
+model,callback,burst,ticks,calls,resumes,hash,draws
+SimpleDLS,False,False,513,257,0,086462150ea1d190,1537
+SimpleDLS,False,True,513,257,0,086462150ea1d190,1537
+SimpleDLS,True,False,513,769,512,88840ff483d04fd4,1537
+SimpleDLS,True,True,513,769,512,88840ff483d04fd4,1537
+Snapshot,False,False,513,257,0,4f65e0592343025b,1537
+Snapshot,False,True,513,257,0,4f65e0592343025b,1537
+Snapshot,True,False,513,769,512,166477d9fd8d8cdd,1537
+Snapshot,True,True,513,769,512,166477d9fd8d8cdd,1537

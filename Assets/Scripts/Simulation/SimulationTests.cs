@@ -91,6 +91,29 @@ namespace DLS.Simulation
             }
             Array.Sort(granularity);
             File.WriteAllText(folder+"/instrumentation.txt",$"allocationCounter={allocationCounter} Stopwatch ticks between adjacent reads mean={granularity.Average():F4} p50={granularity[32767]} p95={granularity[62259]} p99={granularity[64880]}");
+            if(args.Contains("-variants13"))
+            {
+                Performance13();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-pair13"))
+            {
+                Simulator.Pack=Simulator.Native=Simulator.UseTables=true;
+                Simulator.ShareSignals=!args.Contains("-noShare");
+                Simulator.FastConflicts=!args.Contains("-noConflicts");
+                DLS.Kernel.NativeLogic.Events=!args.Contains("-noEvents");
+                EventPlan.MixedEnabled=!args.Contains("-noMixed");
+                if(args.Contains("-noNative")) Simulator.Native=false;
+                Simulator.Model=PropagationModel.SimpleDLS;
+                library.InvalidatePlans();
+                Measure("07",1);
+                Simulator.Model=PropagationModel.Snapshot;
+                Measure("07-snapshot",1);
+                Simulator.Reset();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             CacheChecks();
             Checks();
             LogicChecks();
@@ -98,6 +121,7 @@ namespace DLS.Simulation
             ReplayChecks();
             ThreadChecks();
             OpeningChecks();
+            Version13Checks();
             StressChecks();
             if(args.Contains("-synthetic")) Synthetic();
             if(!args.Contains("-checksOnly"))
@@ -135,7 +159,7 @@ namespace DLS.Simulation
         static ulong PinHash(ulong h, SimPin p) =>
             (((h ^ p.State)*1099511628211UL ^ (uint)p.latestSourceID)*1099511628211UL ^ (uint)p.latestSourceParentChipID)*1099511628211UL;
 
-        static void Measure(string stage)
+        static void Measure(string stage,int repeats=7)
         {
             using var csv = new StreamWriter(folder+"/"+stage+".csv") { AutoFlush = true };
             using var trace = new StreamWriter(folder+"/"+stage+".trace") { AutoFlush = true };
@@ -147,7 +171,7 @@ namespace DLS.Simulation
                 var audio = new SimAudio();
                 int n = name is "MEM-256" or "RAM-sync" or "WIP2" ? 128 : 2048;
                 var times = new long[n];
-                for (int run=0; run<7; run++)
+                for (int run=0; run<repeats; run++)
                 {
                     Simulator.Reset();
 

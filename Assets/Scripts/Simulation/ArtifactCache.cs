@@ -43,6 +43,55 @@ namespace DLS.Simulation
             return Hash(new object[]{source,Dependencies(d,children)});
         }
 
+        // Hash the simulation-facing description directly. A visual change
+        // such as moving a wire bend does not change an executable program.
+        internal static string ProgramKey(ChipDescription d,Definition[] children,out string source)
+        {
+            using var buffer=new MemoryStream();
+            using var writer=new BinaryWriter(buffer);
+            using var sha=SHA256.Create();
+            string Digest() => BitConverter.ToString(sha.ComputeHash(buffer.GetBuffer(),0,(int)buffer.Length))
+                .Replace("-","").ToLowerInvariant();
+            writer.Write(d.Name??"");
+            writer.Write((int)d.ChipType);
+            writer.Write(d.DLSVersion??"");
+            writer.Write(d.HasDisplay());
+            void Pins(PinDescription[] pins)
+            {
+                writer.Write(pins.Length);
+                foreach(var pin in pins) { writer.Write(pin.ID); writer.Write((int)pin.BitCount); }
+            }
+            Pins(d.InputPins);
+            Pins(d.OutputPins);
+            writer.Write(d.SubChips.Length);
+            foreach(var sub in d.SubChips)
+            {
+                writer.Write(sub.ID);
+                writer.Write(sub.Name);
+                writer.Write(sub.InternalData?.Length??-1);
+                if(sub.InternalData!=null) foreach(uint x in sub.InternalData) writer.Write(x);
+            }
+            writer.Write(d.Wires.Length);
+            foreach(var wire in d.Wires)
+            {
+                writer.Write(wire.SourcePinAddress.PinOwnerID); writer.Write(wire.SourcePinAddress.PinID);
+                writer.Write(wire.TargetPinAddress.PinOwnerID); writer.Write(wire.TargetPinAddress.PinID);
+            }
+            source=Digest();
+            writer.Write(Rules);
+            writer.Write(SimPin.StateAbi);
+            writer.Write((int)Simulator.Model);
+            writer.Write(Simulator.Pack);
+            writer.Write(Simulator.Burst);
+            writer.Write(Simulator.Native);
+            writer.Write(Simulator.UseTables);
+            writer.Write(LogicBlock.Fold);
+            writer.Write(LogicBlock.Simplify);
+            writer.Write(LogicBlock.Cse);
+            foreach(var child in children) writer.Write(child.Hash);
+            return Digest();
+        }
+
         static JObject Header(string kind,Definition def,string source)
         {
             var d=def.Source;

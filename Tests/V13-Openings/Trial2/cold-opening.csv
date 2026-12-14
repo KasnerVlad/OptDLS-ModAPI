@@ -1,0 +1,2 @@
+load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick,sim_chips,sim_pins,graph_hits,graph_builds,generated_ops,restored_blocks
+292.448,326.555,1151.614,97,462.357,237.750,147.676,0,0,0,327.048,9.558,50.098,1,170249,504294,0,8,25905,0

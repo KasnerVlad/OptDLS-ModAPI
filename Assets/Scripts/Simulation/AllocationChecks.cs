@@ -69,6 +69,29 @@ namespace DLS.Simulation
                 }
             }
             Simulator.Reset();
+            using var mixedLog=new StreamWriter(folder+"/mixed-alloc.csv");
+            mixedLog.WriteLine("model,ticks,allocations,calls");
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            {
+                Simulator.Model=model;
+                var fixture=new Circuit();
+                var clock=fixture.Gate("CLOCK");
+                fixture.Output(fixture.Gate("NAND",clock,fixture.Input()));
+                var mixed=Simulator.BuildSimChip(fixture.Description("batch allocations"),library);
+                Simulator.RunSimulationStep(mixed,Empty,audio);
+                Simulator.RunBatch(mixed,null,audio,256);
+                var plan=Simulator.Plan.Mixed;
+                Check(plan!=null,"mixed allocation fixture");
+                int calls=plan.Calls;
+                recorder.Reset();
+                recorder.Start();
+                int ticks=0;
+                for(int i=0;i<100;i++) ticks+=Simulator.RunBatch(mixed,null,audio,256);
+                recorder.Stop();
+                mixedLog.WriteLine($"{model},{ticks},{recorder.Count},{plan.Calls-calls}");
+                clean &= recorder.Count==0 && ticks==25600 && plan.Calls-calls==100;
+                Simulator.Reset();
+            }
             Check(clean,"GC.Alloc markers present in hot loop");
         }
     }

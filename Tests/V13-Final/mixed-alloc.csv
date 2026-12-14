@@ -1,0 +1,3 @@
+model,ticks,allocations,calls
+SimpleDLS,25600,0,100
+Snapshot,25600,0,100
