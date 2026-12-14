@@ -23,7 +23,12 @@ namespace DLS.SaveSystem
 		public static Project LoadProject(string projectName)
 		{
 			ProjectDescription projectDescription = LoadProjectDescription(projectName);
-			ChipLibrary chipLibrary = LoadChipLibrary(projectDescription);
+			return FinishProject(projectDescription, ReadChips(projectDescription,SavePaths.GetChipsPath(projectName)));
+		}
+
+		internal static Project FinishProject(ProjectDescription projectDescription, ChipDescription[] chips)
+		{
+			ChipLibrary chipLibrary = LoadChipLibrary(chips);
 			string ram = ChipTypeHelper.GetName(ChipType.dev_Ram_8Bit);
 			if (chipLibrary.IsBuiltinChip(ram))
 			{
@@ -85,25 +90,32 @@ namespace DLS.SaveSystem
 			return projectDescriptions.ToArray();
 		}
 
-		static ChipLibrary LoadChipLibrary(ProjectDescription projectDescription)
+		internal static ChipDescription[] ReadChips(ProjectDescription projectDescription,string chipDirectoryPath)
 		{
-			string chipDirectoryPath = SavePaths.GetChipsPath(projectDescription.ProjectName);
 			ChipDescription[] loadedChips = new ChipDescription[projectDescription.AllCustomChipNames.Length];
 
 			if (!Directory.Exists(chipDirectoryPath) && loadedChips.Length > 0) throw new DirectoryNotFoundException(chipDirectoryPath);
 
-			ChipDescription[] builtinChips = BuiltinChipCreator.CreateAllBuiltinChipDescriptions();
-			HashSet<string> customChipNameHashset = new(ChipDescription.NameComparer);
 
-			for (int i = 0; i < loadedChips.Length; i++)
+			// Read into stable positions. Migration, name resolution and Unity
+			// state remain on the caller after all JSON readers finish.
+			System.Threading.Tasks.Parallel.For(0, loadedChips.Length,
+				new System.Threading.Tasks.ParallelOptions { MaxDegreeOfParallelism = 4 }, i =>
 			{
 				string chipPath = Path.Combine(chipDirectoryPath, projectDescription.AllCustomChipNames[i] + ".json");
 				string chipSaveString = File.ReadAllText(chipPath);
 
 				ChipDescription chipDesc = Serializer.DeserializeChipDescription(chipSaveString);
 				loadedChips[i] = chipDesc ?? throw new InvalidDataException("Invalid chip JSON: " + chipPath);
-				customChipNameHashset.Add(chipDesc.Name);
-			}
+			});
+			return loadedChips;
+		}
+
+		static ChipLibrary LoadChipLibrary(ChipDescription[] loadedChips)
+		{
+			ChipDescription[] builtinChips = BuiltinChipCreator.CreateAllBuiltinChipDescriptions();
+			HashSet<string> customChipNameHashset = new(ChipDescription.NameComparer);
+			foreach (var chip in loadedChips) customChipNameHashset.Add(chip.Name);
 
 
 			// If built-in chip name conflicts with a custom chip, the built-in chip must have been added in a newer version.

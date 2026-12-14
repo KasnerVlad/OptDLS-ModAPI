@@ -13,6 +13,7 @@ namespace DLS.Simulation
 		public static PropagationModel Model;
 		public static bool Pack;
 		internal static bool ForceFull;
+		internal static bool ShareSignals=true, FastConflicts=true;
 		internal static bool UseTables=true, Direct=true, DenseReference, Native=true, Burst=true;
 		static SnapshotReference reference;
 		internal static EventPlan Plan;
@@ -25,13 +26,16 @@ namespace DLS.Simulation
 		static SimChip[] stack;
 		static int[] remaining;
 		internal static void RestoreViews() => Plan?.RestoreViews();
-		internal static bool Prepare(SimChip root)
+		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+		internal static bool IsPrepared(SimChip root) => root==prevRootSimChip && !dirty && Model==activeModel && Pack==packed;
+		internal static bool Prepare(SimChip root,EventPlan prepared=null,int preparedDepth=0)
 		{
-			if (root == prevRootSimChip && !dirty && Model==activeModel && Pack==packed) return false;
+			if (IsPrepared(root)) return false;
 			bool snapshot=Model==PropagationModel.Snapshot;
 			bool order=dirty || prevRootSimChip!=root || activeModel!=Model;
+			Plan?.DetachSignals();
 			var newReference = snapshot && DenseReference ? new SnapshotReference(root) : null;
-			var newPlan = DenseReference ? null : new EventPlan(root,snapshot);
+			var newPlan = DenseReference ? null : prepared ?? new EventPlan(root,snapshot);
 			Plan?.Dispose();
 			reference=newReference;
 			Plan=newPlan;
@@ -44,15 +48,16 @@ namespace DLS.Simulation
 			needsOrderPass |= order;
 			if (!snapshot)
 			{
-				int depth=Depth(root);
+				int depth=preparedDepth>0 ? preparedDepth : Depth(root);
 				stack=new SimChip[depth];
 				remaining=new int[depth];
 			}
 			return true;
 		}
 
-		static int Depth(SimChip c)
+		internal static int Depth(SimChip c)
 		{
+			if(c.Closed) return c.Template.Depth;
 			int max=0;
 			foreach(var child in c.SubChips) if (!child.IsBuiltin) max=Math.Max(max,Depth(child));
 			return max+1;
@@ -68,6 +73,19 @@ namespace DLS.Simulation
 		{
 			long start = Stopwatch.GetTimestamp();
 			int done = 0;
+			if (inputs==null && count>1 && !needsOrderPass && !ForceFull && !DenseReference &&
+				IsPrepared(root) && Plan?.CanBatch==true && audio.Idle && simulationFrame<long.MaxValue)
+			{
+				int limit=(int)Math.Min(Math.Min(count,256),long.MaxValue-simulationFrame);
+				done=Plan.RunTicks(limit,ref synchronousRequests,out uint last);
+				audioState=audio;
+				NoteHash=0;
+				InitialPcg=pcg_rngState=last;
+				simulationFrame+=done;
+				canDynamicReorderThisFrame=(simulationFrame-1)%100==0;
+				UpdateAudioState();
+				return done;
+			}
 			while (done < count && done < 256)
 			{
 				if (simulationFrame == long.MaxValue)
@@ -129,7 +147,7 @@ namespace DLS.Simulation
 			audioState.InitFrame();
 			NoteHash = 0;
 
-			Prepare(rootSimChip);
+			if(!IsPrepared(rootSimChip)) Prepare(rootSimChip);
 
 			InitialPcg = pcg_rngState = (uint)rng.Next();
 			canDynamicReorderThisFrame = simulationFrame % 100 == 0;
@@ -140,7 +158,7 @@ namespace DLS.Simulation
 			if (ForceFull) Plan?.Refresh();
 			if (reference != null) reference.Tick();
 			else if (Model == PropagationModel.Snapshot) Plan.Tick();
-			else if (DenseReference || needsOrderPass)
+			else if (DenseReference || needsOrderPass || canDynamicReorderThisFrame && Plan.OrderedExtension)
 			{
 				bool reordered = StepOrdered(rootSimChip,needsOrderPass);
 				Plan?.AfterOrderPass(reordered);
@@ -205,7 +223,12 @@ namespace DLS.Simulation
 #if SIM_TEST || UNITY_EDITOR
 				OrderedChildren++;
 #endif
-				if (next.IsBuiltin)
+				if (next.Closed)
+				{
+					next.EvaluateClosed();
+					next.Sim_PropagateOutputs();
+				}
+				else if (next.IsBuiltin)
 				{
 					ProcessBuiltinChip(next);
 					next.Sim_PropagateOutputs();
@@ -218,6 +241,16 @@ namespace DLS.Simulation
 				}
 			}
 			return changed;
+		}
+
+		internal static void OrderExpanded(SimChip chip)
+		{
+			var savedStack=stack;
+			var savedRemaining=remaining;
+			stack=new SimChip[chip.Template.Depth];
+			remaining=new int[stack.Length];
+			try { StepOrdered(chip,true); }
+			finally { stack=savedStack; remaining=savedRemaining; }
 		}
 
 		static int ChooseNextSubChip(SimChip[] subChips, int num)
@@ -569,7 +602,8 @@ namespace DLS.Simulation
 				// ---- Bus types ----
 				default:
 				{
-					if (ChipTypeHelper.IsBusOriginType(chip.ChipType))
+					if (chip.Template?.Extension is { } extension) extension.Execute(chip,simulationFrame);
+					else if (ChipTypeHelper.IsBusOriginType(chip.ChipType))
 					{
 						SimPin inputPin = chip.InputPins[0];
 						PinState.Set(ref chip.OutputPins[0].State, inputPin.State);

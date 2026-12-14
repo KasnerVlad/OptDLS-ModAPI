@@ -28,7 +28,11 @@ namespace DLS.Simulation
         static int phase,inputIndex;
         static long published;
         static uint firstPin;
-        static bool finished;
+        static bool finished,ready;
+        static readonly bool OpeningOnly=Array.IndexOf(Args,"-openingOnly")>=0;
+        static int reopen;
+        static long openStart,loaded,firstFrame;
+        static int loadingFrames;
 
         public static void Open(AudioState audio)
         {
@@ -51,7 +55,9 @@ namespace DLS.Simulation
             Saver.SaveProjectDescription(settings);
             Main.audioState=audio;
             Main.SaveAndApplyAppSettings(new AppSettings{ResolutionX=1280,ResolutionY=720,fullscreenMode=FullScreenMode.Windowed});
+            openStart=Stopwatch.GetTimestamp();
             Main.CreateOrLoadProject(name,chip);
+            loaded=Stopwatch.GetTimestamp();
             if(Main.ActiveProject.ViewedChip.ChipName!=chip) throw new InvalidDataException(chip);
             File.WriteAllText(Path.Combine(Folder,"device.txt"),$"{Application.unityVersion} {SystemInfo.processorType} {SystemInfo.graphicsDeviceName} {SystemInfo.graphicsDeviceType} {settings.Propagation} pack={settings.ExperimentalPack64} seed={settings.DeterministicSeed} clock={settings.Prefs_SimStepsPerClockTick}");
             csv=new StreamWriter(Path.Combine(Folder,"frames.csv"));
@@ -68,6 +74,26 @@ namespace DLS.Simulation
         {
             if(finished) return;
             stamp=Stopwatch.GetTimestamp();
+            if(firstFrame==0) firstFrame=stamp;
+            if(project.IsOpening) loadingFrames++;
+            else if(!ready)
+            {
+                ready=true;
+                double ms=1000d/Stopwatch.Frequency;
+                File.WriteAllText(Path.Combine(Folder,reopen==0?"opening.csv":"reopen.csv"),
+                    "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs\n"+
+                    $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(stamp-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs}\n");
+                if(OpeningOnly && reopen==0)
+                {
+                    reopen++;
+                    ready=false;
+                    loadingFrames=0;
+                    firstFrame=0;
+                    openStart=Stopwatch.GetTimestamp();
+                    project.LoadDevChipOrCreateNewIfDoesntExist(project.ActiveDevChipName);
+                    loaded=Stopwatch.GetTimestamp();
+                }
+            }
             tick=project.CompletedTick;
             published=project.ViewedChip.PublishedTick;
             var inputs=project.ViewedChip.GetInputPins();
@@ -80,7 +106,7 @@ namespace DLS.Simulation
                 if(pins.Length>0) pins[0].Pin.PlayerInputState^=1;
                 inputIndex=next;
             }
-            if(stamp-phaseStart<Duration*Stopwatch.Frequency) return;
+            if(OpeningOnly || stamp-phaseStart<Duration*Stopwatch.Frequency) return;
             project.description.Prefs_SimPaused=phase==3;
             project.description.Pace=phase==2 ? SimulationPace.Unlimited : SimulationPace.RealTime;
             project.description.Prefs_SimTargetStepsPerSecond=phase==0 ? 1000 : 20000;
@@ -94,7 +120,16 @@ namespace DLS.Simulation
             csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin}");
             previous=stamp;
             waiting=0;
-            if(elapsed<Duration) return;
+            if(OpeningOnly && ready)
+            {
+                finished=true;
+                csv.Dispose();
+                Main.ActiveProject.NotifyExit();
+                Debug.Log("OPENING_TEST_OK");
+                Application.Quit();
+                return;
+            }
+            if(OpeningOnly || elapsed<Duration) return;
             csv.Flush();
             Debug.Log($"FRAME_TEST {Names[phase]} {Screen.width}x{Screen.height} frame={Time.frameCount} tick={tick}");
             phaseStart=stamp;

@@ -1,0 +1,7 @@
+Shared slots 4, conflict deliveries 10, components 5
+C# and Burst full circuit batches, synchronous stop and RNG state OK
+Unknown extension contract ran every tick in both models
+Lazy LUT expansion matches full instance order, pins and RAM at ticks 103-201
+Binary image warm reload and truncated file recovery OK
+Rewire while loading discarded one obsolete plan, preserved input and executed one queued step
+Reused a compiled graph with isolated pins and invalidated it on library change

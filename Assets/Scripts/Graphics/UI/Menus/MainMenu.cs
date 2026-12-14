@@ -71,6 +71,9 @@ namespace DLS.Graphics
 		static (bool compatible, string message)[] projectCompatibilities;
 
 		static int selectedProjectIndex;
+		static System.Threading.Tasks.Task<ChipDescription[]> loading;
+		static ProjectDescription requested;
+		static string loadError;
 
 		static readonly string authorString = "Created by: Sebastian Lague";
 		static readonly string versionString = $"Version: {Main.DLSVersion} ({Main.LastUpdatedString})";
@@ -84,6 +87,7 @@ namespace DLS.Graphics
 			
 			if (KeyboardShortcuts.CancelShortcutTriggered && activePopup == PopupKind.None)
 			{
+				loading=null;
 				BackToMain();
 			}
 
@@ -176,6 +180,22 @@ namespace DLS.Graphics
 
 		static void DrawLoadProjectScreen()
 		{
+			if(loading!=null)
+			{
+				if(!loading.IsCompleted)
+				{
+					UI.DrawText("Loading project...  Esc to cancel",MenuHelper.Theme.FontBold,MenuHelper.Theme.FontSizeRegular,UI.Centre,Anchor.TextCentre,Color.white);
+					return;
+				}
+				var result=loading;
+				loading=null;
+				try
+				{
+					Main.StartProject(Loader.FinishProject(requested,result.GetAwaiter().GetResult()),string.Empty);
+					return;
+				}
+				catch(System.Exception ex) { loadError=ex.GetBaseException().Message; }
+			}
 			const int backButtonIndex = 0;
 			const int deleteButtonIndex = 1;
 			const int duplicateButtonIndex = 2;
@@ -212,7 +232,18 @@ namespace DLS.Graphics
 			else if (buttonIndex == deleteButtonIndex) activePopup = PopupKind.DeleteConfirmation;
 			else if (buttonIndex == duplicateButtonIndex) activePopup = PopupKind.NamePopup_DuplicateProject;
 			else if (buttonIndex == renameButtonIndex) activePopup = PopupKind.NamePopup_RenameProject;
-			else if (buttonIndex == openButtonIndex) Main.CreateOrLoadProject(SelectedProjectName, string.Empty);
+			else if (buttonIndex == openButtonIndex)
+			{
+				loadError=null;
+				try
+				{
+					var description=requested=Loader.LoadProjectDescription(SelectedProjectName);
+					string directory=SavePaths.GetChipsPath(SelectedProjectName);
+					loading=System.Threading.Tasks.Task.Run(()=>Loader.ReadChips(description,directory));
+				}
+				catch(System.Exception ex) { loadError=ex.GetBaseException().Message; }
+			}
+			if(loadError!=null) UI.DrawText(loadError,buttonTheme.font,buttonTheme.fontSize,UI.PrevBounds.BottomLeft,Anchor.TopLeft,Color.yellow);
 		}
 
 		static bool ProjectNameValidator(string inputString) => inputString.Length <= 20 && !SaveUtils.NameContainsForbiddenChar(inputString);

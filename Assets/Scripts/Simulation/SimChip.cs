@@ -11,6 +11,21 @@ namespace DLS.Simulation
 		public readonly int ID;
 		internal Definition Template;
 		internal Region Region;
+		internal bool Closed;
+		internal uint[] ClosedInputs;
+
+		internal void EvaluateClosed()
+		{
+			ClosedInputs ??= new uint[InputPins.Length];
+			for(int i=0;i<InputPins.Length;i++) ClosedInputs[i]=InputPins[i].State;
+			Template.Table.Apply(this,Simulator.Direct);
+			for(int i=0;i<OutputPins.Length;i++)
+			{
+				var address=Template.Ports[Template.OutputDrivers[i]];
+				OutputPins[i].latestSourceParentChipID=address[0];
+				OutputPins[i].latestSourceID=address[1];
+			}
+		}
 		internal int Entry, Exit;
 		internal int LastReadAddress = -1;
 		internal long PulseDue = -1;
@@ -20,6 +35,7 @@ namespace DLS.Simulation
 		{
 			numInputsReady = 0;
 			Region = null;
+			ClosedInputs = null;
 			LastReadAddress = -1;
 			PulseDue = -1;
 			foreach (var p in InputPins) p.Reset(ID == -1);
@@ -53,7 +69,7 @@ namespace DLS.Simulation
 			ID = -1;
 		}
 
-		public SimChip(ChipDescription desc, int id, uint[] internalState, SimChip[] subChips)
+		public SimChip(ChipDescription desc, int id, uint[] internalState, SimChip[] subChips, SimulationRandom random=null)
 		{
 			SubChips = subChips;
 			foreach (var child in SubChips) child.CreationIndex = nextIndex++;
@@ -101,7 +117,7 @@ namespace DLS.Simulation
 				Span<byte> randomBytes = stackalloc byte[4];
 				for (int i = 0; i < InternalState.Length - 1; i++)
 				{
-					Simulator.rng.NextBytes(randomBytes);
+					(random ?? Simulator.rng).NextBytes(randomBytes);
 					InternalState[i] = BitConverter.ToUInt32(randomBytes);
 				}
 			}
@@ -155,6 +171,7 @@ namespace DLS.Simulation
 
 		internal void IndexView()
 		{
+			if (Closed) DefinitionCompiler.Expand(this);
 			if (pinMap != null) return;
 			childMap = new Dictionary<int,SimChip>();
 			pinMap = new Dictionary<(int,int),SimPin>();
@@ -272,6 +289,7 @@ namespace DLS.Simulation
 
 				Array.Resize(ref sourcePin.ConnectedTargetPins, sourcePin.ConnectedTargetPins.Length + 1);
 				sourcePin.ConnectedTargetPins[^1] = targetPin;
+				targetPin.Detach();
 				targetPin.numInputConnections++;
 				if (targetPin.numInputConnections == 1 && targetChip != null) targetChip.numConnectedInputs++;
 			}
@@ -297,6 +315,7 @@ namespace DLS.Simulation
 					Array.Copy(sourcePin.ConnectedTargetPins, i + 1, newArray, i, sourcePin.ConnectedTargetPins.Length - i - 1);
 					sourcePin.ConnectedTargetPins = newArray;
 
+					removeTargetPin.Detach();
 					removeTargetPin.numInputConnections -= 1;
 					if (removeTargetPin.numInputConnections == 0)
 					{

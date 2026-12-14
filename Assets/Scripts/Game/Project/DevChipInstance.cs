@@ -24,6 +24,13 @@ namespace DLS.Game
 
 		public SimChip SimChip;
 		bool hasSimChip;
+		internal long EditVersion;
+		internal int ViewOwner;
+		internal bool ForwardEdit()
+		{
+			EditVersion++;
+			return hasSimChip;
+		}
 
 		public string ChipName => LastSavedDescription == null ? string.Empty : LastSavedDescription.Name;
 
@@ -219,7 +226,7 @@ namespace DLS.Game
 		public void AddNewSubChip(SubChipInstance subChip, bool isLoading)
 		{
 			AddElement(subChip);
-			if (!isLoading)
+			if (!isLoading && ForwardEdit())
 			{
 				Simulator.AddSubChip(SimChip, subChip.Description, Project.ActiveProject.chipLibrary, subChip.ID, subChip.InternalData);
 			}
@@ -228,7 +235,7 @@ namespace DLS.Game
 		public void AddNewDevPin(DevPinInstance pin, bool isLoadingFromFile)
 		{
 			AddElement(pin);
-			if (!isLoadingFromFile)
+			if (!isLoadingFromFile && ForwardEdit())
 			{
 				Simulator.AddPin(SimChip, pin.ID, pin.IsInputPin, (int)pin.BitCount);
 			}
@@ -240,7 +247,7 @@ namespace DLS.Game
 			if (insert) Wires.Insert(insertIndex, wire);
 			else Wires.Add(wire);
 
-			if (!isLoading)
+			if (!isLoading && ForwardEdit())
 			{
 				Simulator.AddConnection(SimChip, wire.SourcePin.Address, wire.TargetPin.Address);
 			}
@@ -264,7 +271,7 @@ namespace DLS.Game
 		{
 			DeleteWiresAttachedToPin(devPin.Pin);
 			RemoveElement(devPin);
-			Simulator.RemovePin(SimChip, devPin.ID);
+			if (ForwardEdit()) Simulator.RemovePin(SimChip, devPin.ID);
 		}
 
 		public void DeleteWire(WireInstance wireToDelete)
@@ -273,7 +280,7 @@ namespace DLS.Game
 			if (!success) return; // Wire already deleted
 
 			// Remove from simulation
-			if (hasSimChip)
+			if (ForwardEdit())
 			{
 				Simulator.RemoveConnection(SimChip, wireToDelete.SourcePin.Address, wireToDelete.TargetPin.Address);
 			}
@@ -368,7 +375,7 @@ namespace DLS.Game
 			DeleteWiresAttachedToElement(subChip.ID);
 			RemoveElement(subChip);
 
-			if (hasSimChip) Simulator.RemoveSubChip(SimChip, subChip.ID);
+			if (ForwardEdit()) Simulator.RemoveSubChip(SimChip, subChip.ID);
 		}
 
 		// Delete subchip with given id (if it exists)

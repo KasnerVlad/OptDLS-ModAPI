@@ -97,6 +97,8 @@ namespace DLS.Kernel
             }
         }
 
+        public bool Contains(int rank) => ((single ? leafWord : words[rank>>6]) & (1UL<<(rank&63)))!=0;
+
         public int FirstChunk()
         {
             if(single) return leafWord==0 ? -1 : 0;

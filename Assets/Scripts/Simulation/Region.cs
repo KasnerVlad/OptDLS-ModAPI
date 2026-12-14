@@ -9,7 +9,8 @@ namespace DLS.Simulation
     {
         readonly SimChip chip;
         readonly TruthTable table;
-        readonly PureProgram fallback;
+        PureProgram fallback;
+        PureProgram View => fallback ??= new PureProgram(chip);
         readonly uint[][] values, history;
         readonly long[] due, changes;
         readonly uint[] visible, live;
@@ -27,7 +28,7 @@ namespace DLS.Simulation
             table=c.Template.Table;
             Snapshot=snapshot;
             delay=snapshot ? table.delayTicks : 1;
-            fallback=new PureProgram(c);
+            if(snapshot || table.zPolicy!="data") fallback=new PureProgram(c);
             int window=delay==1 ? 1 : table.historyTicks+1;
             changes=new long[window];
             history=Enumerable.Range(0,window).Select(_=>new uint[c.InputPins.Length]).ToArray();
@@ -124,7 +125,7 @@ namespace DLS.Simulation
                 if(Snapshot)
                 {
                     for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
-                    fallback.Run();
+                    View.Run();
                     for(int i=0;i<visible.Length;i++) chip.OutputPins[i].State=visible[i];
                 }
             }
@@ -135,7 +136,8 @@ namespace DLS.Simulation
                 changes[cursor]=now;
                 for(int i=0;i<live.Length;i++) history[cursor][i]=chip.InputPins[i].State;
                 for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
-                if(!Simulator.UseTables || !table.Apply(chip,Simulator.Direct)) fallback.Run();
+                if(chip.Closed) chip.EvaluateClosed();
+                else if(!Simulator.UseTables || !table.Apply(chip,Simulator.Direct)) View.Run();
                 if(pending==null)
                 {
                     if(now<=long.MaxValue-(delay-1)) Push(now+(delay-1),null);
@@ -162,6 +164,7 @@ namespace DLS.Simulation
 
         internal void Restore()
         {
+            if(chip.Closed) DefinitionCompiler.Expand(chip);
             long now=Simulator.simulationFrame;
             if(start<0 || restored==now || delay==1 && restored>=changes[cursor]) return;
             restored=now;
@@ -180,7 +183,7 @@ namespace DLS.Simulation
                 int at=cursor;
                 while(changes[at]>tick) at=(at+changes.Length-1)%changes.Length;
                 for(int i=0;i<live.Length;i++) chip.InputPins[i].State=history[at][i];
-                if(delay==1) fallback.Run();
+                if(delay==1) View.Run();
                 else replay.Tick();
                 if(tick==now) break;
             }

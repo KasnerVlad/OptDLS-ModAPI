@@ -83,6 +83,12 @@ namespace DLS.Game
 			if (Loader.ProjectExists(projectName)) ActiveProject = LoadProject(projectName);
 			else ActiveProject = CreateProject(projectName);
 
+			StartProject(ActiveProject,startupChipName);
+		}
+
+		internal static void StartProject(Project project,string startupChipName)
+		{
+			ActiveProject=project;
 			ActiveProject.LoadDevChipOrCreateNewIfDoesntExist(startupChipName);
 			ActiveProject.audioState = audioState;
 			ActiveProject.StartSimulation();

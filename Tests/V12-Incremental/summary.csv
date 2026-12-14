@@ -1,0 +1,5 @@
+phase,kind,n,median_load_project_ms,median_first_update_ms,median_ready_ms,median_frames_while_loading,median_compile_ms,median_bind_ms,median_plan_ms,max_ready_ms
+cold,opening,7,321.567,361.837,2249.506,222.0,1489.573,236.672,193.855,2523.761
+cold,reopen,7,3.739,7.34,1029.277,121.0,492.802,180.273,315.584,1091.778
+warm,opening,7,322.554,365.819,1360.929,117.0,584.464,226.476,235.094,1567.673
+warm,reopen,7,3.873,7.644,956.781,112.0,494.452,196.571,209.049,1054.204

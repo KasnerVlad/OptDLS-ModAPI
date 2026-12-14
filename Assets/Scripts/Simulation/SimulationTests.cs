@@ -97,6 +97,7 @@ namespace DLS.Simulation
             LocalOrderChecks();
             ReplayChecks();
             ThreadChecks();
+            OpeningChecks();
             StressChecks();
             if(args.Contains("-synthetic")) Synthetic();
             if(!args.Contains("-checksOnly"))

@@ -12,7 +12,11 @@ namespace DLS.Simulation
     internal sealed class Definition
     {
         internal string Hash;
-        internal bool Pure, Route, BinarySafe, Cyclic;
+        internal int Depth=1;
+        internal int[] OutputDrivers;
+        internal LogicBlock.Recipe Recipe;
+        internal LogicExtension Extension;
+        internal bool Pure, Route, BinarySafe, Cyclic, Interactive;
         internal int[] Order, Levels, Components;
         internal Dictionary<(bool,bool,bool,bool),bool> Profiles;
         internal int[][] Ports, Routes;
@@ -188,6 +192,7 @@ namespace DLS.Simulation
         readonly Dictionary<ChipDescription,Definition> known = new();
         readonly List<string> path = new();
         readonly ArtifactCache cache;
+        internal bool UseImages;
         internal DefinitionCompiler(ChipLibrary library, string directory)
         {
             this.library = library;
@@ -216,11 +221,14 @@ namespace DLS.Simulation
             path.Add(d.Name);
             try
             {
-                var def = new Definition { Source=d };
+                var def = new Definition { Source=d,Interactive=UseImages };
                 def.Children = d.SubChips.Select(x=>Compile(library.GetChipDescription(x.Name))).ToArray();
                 def.Hash = ArtifactCache.Graph(d,def.Children,out string source);
                 if (d.ChipType != ChipType.Custom)
                 {
+                    def.Extension=library.Extension(d.ChipType);
+                    if(def.Extension is { } ext)
+                        def.Hash=ArtifactCache.Hash(new { def.Hash, ext.ImplementationVersion,ext.ContractVersion,ext.Effects });
                     def.Route = IsRoute(d.ChipType);
                     def.Pure = def.Route || d.ChipType is ChipType.Nand or ChipType.TriStateBuffer;
                     def.BinarySafe = d.ChipType == ChipType.Nand;
@@ -228,9 +236,13 @@ namespace DLS.Simulation
                 }
                 else
                 {
+                    def.Depth=1+def.Children.Select(c=>c.Depth).DefaultIfEmpty().Max();
                     Analyze(def);
                     bool saved = persist && library.TryGetChipDescription(d.Name ?? "",out var original) && original==d;
-                    if (def.Pure && !def.Route && d.InputPins.Sum(p=>(int)p.BitCount)<=16 && d.OutputPins.Length>0)
+                    var image=UseImages && saved && library.CacheDirectory!=null ? new ProgramImage(library.CacheDirectory,def) : null;
+                    bool loaded=image?.TryLoad()==true;
+                    if(loaded && def.Table?.directOp!=null) def.Delay=def.History=1;
+                    if (!loaded && def.Pure && !def.Route && d.InputPins.Sum(p=>(int)p.BitCount)<=16 && d.OutputPins.Length>0)
                     {
                         def.Table = saved ? cache.ReadTable(def,source) : null;
                         if (def.Table == null)
@@ -247,7 +259,20 @@ namespace DLS.Simulation
                     {
                         def.Storage=cache;
                         def.SourceHash=source;
-                        cache.Link(def,source);
+                        if(!loaded)
+                        {
+                            cache.Link(def,source);
+                            image?.Save();
+                        }
+                    }
+                }
+                if(def.BinarySafe && def.Table!=null)
+                {
+                    def.OutputDrivers=Enumerable.Repeat(-1,d.OutputPins.Length).ToArray();
+                    foreach(var edge in def.Routes)
+                    {
+                        int index=edge[1]-d.InputPins.Length;
+                        if((uint)index<def.OutputDrivers.Length) def.OutputDrivers[index]=edge[0];
                     }
                 }
                 if (persist) known[d]=def;
@@ -356,7 +381,7 @@ namespace DLS.Simulation
         }
 
         // Kosaraju on local instance indices. Ignore the external output sentinel.
-        static int[] Components(List<int>[] edges)
+        internal static int[] Components(List<int>[] edges)
         {
             int n=edges.Length;
             var incoming=Enumerable.Range(0,n).Select(_=>new List<int>()).ToArray();
@@ -396,9 +421,13 @@ namespace DLS.Simulation
         // Only the deletion/relink path supplies an old tree. Consume unchanged
         // instances in place at a stopped batch boundary, retaining their queues,
         // memory, internal connections and ordering without spending RNG draws.
-        public static SimChip Instantiate(Definition def,int id,uint[] state,SimChip previous=null)
+        public static SimChip Instantiate(Definition def,int id,uint[] state,SimChip previous=null,SimulationRandom random=null,bool lazy=false)
         {
             var d=def.Source;
+            // Closed LUT instances cannot contain state, conflicts or foreign effects.
+            if(lazy && id!=-1 && def.OutputDrivers!=null && def.Table.zPolicy=="data" &&
+                d.Displays is not { Length: >0 } && def.OutputDrivers.All(i=>i>=0))
+                return new SimChip(d,id,state,Array.Empty<SimChip>(),random) { Template=def,Closed=true };
             var children=def.Children.Length==0 ? Array.Empty<SimChip>() : new SimChip[def.Children.Length];
             for(int i=0;i<children.Length;i++)
             {
@@ -414,12 +443,48 @@ namespace DLS.Simulation
                 else
                 {
                     if(old?.Template!=null && !ChipDescription.NameMatch(old.Template.Source.Name,sub.Name)) old=null;
-                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData,old);
+                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData,old,random,lazy && !def.Pure);
                 }
             }
             bool rom=d.ChipType==ChipType.Rom_256x16;
-            var c=new SimChip(d,id,rom ? null : state,children) { Template=def };
+            var c=new SimChip(d,id,rom ? null : state,children,random) { Template=def };
             if(rom) c.ShareRom(def.Rom(state));
+            Connect(def,c,children);
+            if(previous!=null)
+                foreach(var child in children)
+                    foreach(var pin in child.InputPins)
+                        if(pin.numInputConnections==0) pin.Reset(false);
+            return c;
+        }
+
+        internal static void Expand(SimChip c)
+        {
+            if(!c.Closed) return;
+            var def=c.Template;
+            var children=new SimChip[def.Children.Length];
+            for(int i=0;i<children.Length;i++)
+            {
+                var sub=def.Source.SubChips[i];
+                children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData);
+                children[i].CreationIndex=i;
+            }
+            c.SubChips=children;
+            Connect(def,c,children);
+            c.Closed=false;
+            if(c.ClosedInputs!=null)
+            {
+                for(int i=0;i<c.InputPins.Length;i++)
+                    (c.InputPins[i].State,c.ClosedInputs[i])=(c.ClosedInputs[i],c.InputPins[i].State);
+                var outputs=c.OutputPins.Select(p=>p.State).ToArray();
+                Simulator.OrderExpanded(c);
+                for(int i=0;i<c.OutputPins.Length;i++) c.OutputPins[i].State=outputs[i];
+                for(int i=0;i<c.InputPins.Length;i++) c.InputPins[i].State=c.ClosedInputs[i];
+                c.ClosedInputs=null;
+            }
+        }
+
+        static void Connect(Definition def,SimChip c,SimChip[] children)
+        {
             if(def.Routes is { Length: >0 })
             {
                 var slots=new SimPin[def.Ports.Length];
@@ -445,11 +510,6 @@ namespace DLS.Simulation
                     from.ConnectedTargetPins[from.ConnectedTargetPins.Length-from.Fanout--]=slots[pair[1]];
                 }
             }
-            if(previous!=null)
-                foreach(var child in children)
-                    foreach(var pin in child.InputPins)
-                        if(pin.numInputConnections==0) pin.Reset(false);
-            return c;
         }
     }
 }

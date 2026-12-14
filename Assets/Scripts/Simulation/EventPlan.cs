@@ -21,6 +21,8 @@ namespace DLS.Simulation
             internal LogicBlock Native;
             internal SimPin Resolve;
             internal bool[] Choices;
+            internal bool DeliveryOnly,Reusable,RequiresTick;
+            internal uint[] Previous;
 
         }
 
@@ -39,6 +41,7 @@ namespace DLS.Simulation
 
         public long Executed, Partial, Full, Links;
         public int Count => code.Length;
+        internal bool OrderedExtension { get; private set; }
         public bool Packed => native.Any(block=>block.Packed);
         public EventPlan(SimChip root, bool snapshot)
         {
@@ -70,6 +73,7 @@ namespace DLS.Simulation
                 pins.AddRange(c.InputPins);
                 pins.AddRange(c.OutputPins);
                 if(c!=root) foreach(var p in c.OutputPins) Send(p);
+                if(c.Closed && (snapshot || !Simulator.UseTables)) DefinitionCompiler.Expand(c);
                 var table=c.Template?.Table;
                 bool use=table!=null && (snapshot ? table.directOp!=null || Simulator.UseTables && table.delayTicks>1 : Simulator.UseTables);
                 if(use)
@@ -121,7 +125,7 @@ namespace DLS.Simulation
                 foreach(var pin in pins)
                 {
                     if(!inputs.TryGetValue(pin,out var sources)) continue;
-                    var resolve=new Op { Resolve=pin,Read=sources.ToArray(),Write=new[]{pin},Choices=new bool[sources.Count-1] };
+                    var resolve=new Op { Resolve=pin,Read=sources.ToArray(),Write=new[]{pin},Choices=new bool[sources.Count-1],Previous=new uint[sources.Count] };
                     conflicts.Add(resolve);
                     pin.Resolver=ops.Count;
                     ops.Add(resolve);
@@ -139,11 +143,15 @@ namespace DLS.Simulation
             {
                 Op op=code[i];
                 op.TimerId=op.Rank=i;
+                var extension=op.Chip?.Template?.Extension;
+                op.RequiresTick=op.Chip?.ChipType==ChipType.Buzzer || extension?.NeedsTick==true;
+                if(extension?.Ordered==true) OrderedExtension=true;
                 if(timerRanks!=null) timerRanks[i]=i;
                 if(op.Resolve!=null) op.Resolve.Resolver=i;
                 else foreach(var p in op.Read) p.Consumer=i;
             }
-            recurrent=code.Where(o=>o.Chip?.ChipType==ChipType.Buzzer || o.Write.Any(p=>p.DrivesConflict)).ToArray();
+            if(!snapshot && Simulator.ShareSignals) LinkSignals();
+            recurrent=code.Where(o=>o.RequiresTick || o.Write.Any(p=>p.DrivesConflict)).ToArray();
             keys=code.Where(o=>o.Chip?.ChipType==ChipType.Key).ToArray();
             pulses=code.Where(o=>o.Chip?.ChipType==ChipType.Pulse).ToArray();
             clocks=code.Where(o=>o.Chip?.ChipType==ChipType.Clock).ToArray();
@@ -226,6 +234,22 @@ namespace DLS.Simulation
             }
             current.MarkAll();
             calendar.Clear();
+            BindSignals();
+        }
+
+        internal bool CanBatch => !snapshot && code.Length==1 && code[0].Native?.CanBatch==true;
+        internal int RunTicks(int count,ref int requests,out uint last)
+        {
+            bool active=!current.Empty;
+            if(active) current.Take(0);
+            for(int i=0;i<external.Length;i++)
+            {
+                uint state=root.InputPins[i].State;
+                active|=state!=external[i];
+                external[i]=state;
+            }
+            if(active) Executed++;
+            return code[0].Native.RunTicks(count,ref requests,out last);
         }
 
         public void Tick()
@@ -249,7 +273,11 @@ namespace DLS.Simulation
                 foreach(var op in clocks) current.Mark(op.Rank);
             }
             calendar.Wake(Simulator.simulationFrame,current,timerRanks);
-            foreach(var op in recurrent) current.Mark(op.Rank);
+            foreach(var op in recurrent)
+            {
+                op.DeliveryOnly=Simulator.FastConflicts && !op.RequiresTick && !current.Contains(op.Rank);
+                current.Mark(op.Rank);
+            }
             foreach(var op in conflicts)
             {
                 for(int i=0;i<op.Choices.Length;i++) op.Choices[i]=Simulator.RandomBool();
@@ -263,6 +291,7 @@ namespace DLS.Simulation
                 Drain(true);
             }
             (current,next)=(next,current);
+            if(!bound && !snapshot) BindSignals();
         }
 
         void Drain(bool publishing)
@@ -276,6 +305,12 @@ namespace DLS.Simulation
                 do
                 {
                     Op op=code[current.Take(chunk,full ? bit++ : -1)];
+                    if(op.DeliveryOnly)
+                    {
+                        op.DeliveryOnly=false;
+                        Deliver(op);
+                        continue;
+                    }
                     Executed++;
                     if(op.DrawBefore)
                     {
@@ -284,11 +319,8 @@ namespace DLS.Simulation
                     }
                     if(op.Resolve!=null)
                     {
-                        var target=op.Resolve;
-                        uint old=target.State;
-                        target.Copy(op.Read[0]);
-                        for(int i=1;i<op.Read.Length;i++) target.Resolve(op.Read[i],op.Choices[i-1]);
-                        if(target.State!=old) Mark(target.Consumer,op.Rank,publishing);
+                        if(!Simulator.FastConflicts) op.Reusable=false;
+                        ResolveSnapshot(op,publishing);
                         continue;
                     }
                     if(!op.Boundary)
@@ -318,6 +350,7 @@ namespace DLS.Simulation
         void Mark(int target,int source,bool publishing)
         {
             bool defer=snapshot ? publishing && code[target].Stage : target<=source;
+            if(!defer) code[target].DeliveryOnly=false;
             (defer ? next : current).Mark(target);
         }
 
@@ -326,12 +359,17 @@ namespace DLS.Simulation
             foreach(var pin in op.Write)
             {
                 if(!pin.DrivesConflict && pin.Sent && pin.SentValue==pin.State) continue;
+                bool changed=!pin.Sent || pin.SentValue!=pin.State;
                 pin.Sent=true;
                 pin.SentValue=pin.State;
                 foreach(var p in pin.ConnectedTargetPins)
                 {
                     Links++;
-                    if(p.numInputConnections>1)
+                    if(p.Driver!=null)
+                    {
+                        if(changed) Mark(p.Consumer,op.Rank,false);
+                    }
+                    else if(p.numInputConnections>1)
                     {
                         if(snapshot) Mark(p.Resolver,op.Rank,publishing);
                         else
@@ -366,6 +404,7 @@ namespace DLS.Simulation
         }
         public void Dispose()
         {
+            DetachSignals();
             calendar?.Dispose();
             current?.Dispose();
             next?.Dispose();

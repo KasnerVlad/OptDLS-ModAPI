@@ -7,7 +7,23 @@ namespace DLS.Simulation
 		public readonly int ID;
 		public readonly SimChip parentChip;
 		public readonly bool isInput;
-		public uint State;
+		uint value;
+		internal SimPin Driver;
+		public ref uint State
+		{
+			[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+			get
+			{
+				if(Driver!=null) return ref Driver.value;
+				return ref value;
+			}
+		}
+		internal void Detach()
+		{
+			if(Driver==null) return;
+			value=Driver.value;
+			Driver=null;
+		}
 
 		public SimPin[] ConnectedTargetPins = Array.Empty<SimPin>();
 
@@ -29,6 +45,7 @@ namespace DLS.Simulation
 		public readonly int Width;
 		internal void Reset(bool keep)
 		{
+			Detach();
 			if (!keep) PinState.SetAllDisconnected(ref State);
 			latestSourceID = latestSourceParentChipID = -1;
 			lastUpdatedFrameIndex = -1;
@@ -56,6 +73,7 @@ namespace DLS.Simulation
 
 		internal void Resolve(SimPin source, bool useUnion)
 		{
+			if (source.State == State) return;
 			uint union = source.State | State;
 			uint both = source.State & State;
 			uint z = union >> 16;

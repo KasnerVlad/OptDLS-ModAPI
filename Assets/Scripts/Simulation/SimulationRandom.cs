@@ -31,6 +31,13 @@ namespace DLS.Simulation
                 }
         }
 
+        internal SimulationRandom Fork()
+        {
+            var copy=new SimulationRandom(1) { i=i,j=j,draws=draws };
+            table.CopyTo(copy.table,0);
+            return copy;
+        }
+
         public int Next()
         {
             if (++i == 56) i = 1;

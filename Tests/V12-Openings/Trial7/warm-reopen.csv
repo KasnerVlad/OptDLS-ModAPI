@@ -1,0 +1,2 @@
+load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits
+3.008,7.167,844.002,67,533.268,202.848,100.663,0,226

@@ -15,7 +15,14 @@ namespace DLS.Simulation
         readonly NativeLogic program;
         readonly int[] outputs;
         readonly SimChip chip;
-        readonly PureProgram view;
+        PureProgram view;
+        internal sealed class Recipe
+        {
+            internal int[] Outputs;
+            internal Instruction[] Code;
+            internal int Size,Groups;
+            internal (bool,bool,bool,bool,bool) Options;
+        }
         readonly uint[] inputs;
         bool pending;
         internal static string Profile;
@@ -26,7 +33,16 @@ namespace DLS.Simulation
         public LogicBlock(SimChip root)
         {
             chip=root;
-            view=new PureProgram(root);
+            inputs=new uint[root.InputPins.Length];
+            var options=(Simulator.Pack,Simulator.Burst,Simplify,Fold,Cse);
+            if(root.Template.Recipe is { } saved && saved.Options==options)
+            {
+                outputs=saved.Outputs;
+                program=new NativeLogic(saved.Code,saved.Size,saved.Groups);
+                program[0]=0xffff0000;
+                program[2]=1;
+                return;
+            }
             var slots=new Dictionary<SimPin,int>();
             var ops=new List<Instruction>();
             var binary=new HashSet<int>{1,2};
@@ -58,7 +74,6 @@ namespace DLS.Simulation
                 expressions[key]=dest;
                 return dest;
             }
-            inputs=new uint[root.InputPins.Length];
             foreach(var p in root.InputPins) slots[p]=size++;
             foreach(var entry in new PureProgram(root,true).Code)
             {
@@ -112,13 +127,16 @@ namespace DLS.Simulation
             }
             outputs=root.OutputPins.Select(Slot).ToArray();
             var scalar=ops.ToArray();
-            program=Simulator.Pack ? SelectProgram(scalar,size,inputs.Length,root.Template) : new NativeLogic(scalar,size,0);
+            Instruction[] chosen=scalar;
+            program=Simulator.Pack ? SelectProgram(scalar,size,inputs.Length,root.Template,out chosen) : new NativeLogic(scalar,size,0);
+            root.Template.Recipe=new Recipe { Outputs=outputs,Code=chosen,Size=size,Groups=program.GroupCount,Options=options };
             program[0]=0xffff0000;
             program[2]=1;
         }
 
-        static NativeLogic SelectProgram(Instruction[] scalar,int size,int inputs,Definition template)
+        static NativeLogic SelectProgram(Instruction[] scalar,int size,int inputs,Definition template,out Instruction[] chosen)
         {
+            chosen=scalar;
             // All lanes must read slots defined before the group.
             var candidate=new List<Instruction>();
             int groups=0;
@@ -161,9 +179,19 @@ namespace DLS.Simulation
             var packed=candidate.ToArray();
             var profile=(Simulator.Burst,Simplify,Fold,Cse);
             if(template.Profiles!=null && template.Profiles.TryGetValue(profile,out bool accepted))
+            {
+                if(accepted) chosen=packed;
                 return accepted ? new NativeLogic(packed,size,groups) : new NativeLogic(scalar,size,0);
+            }
             long[] measurements=null;
             bool cached=template.Storage?.RestoreProfile(template,packed,size,out measurements)==true;
+            // Profiling is an offline operation. Never benchmark thousands of
+            // trial runs on the critical path to opening a project.
+            if(!cached && template.Interactive)
+            {
+                Profile="scalar: no verified offline profile";
+                return new NativeLogic(scalar,size,0);
+            }
             bool use=true;
             int[] rates={1,10,50,100};
             if(!cached)
@@ -195,6 +223,7 @@ namespace DLS.Simulation
             Profile=(use?"packed":"scalar")+details;
             template.Profiles ??= new Dictionary<(bool,bool,bool,bool),bool>();
             template.Profiles[profile]=use;
+            if(use) chosen=packed;
             return use ? new NativeLogic(packed,size,groups) : new NativeLogic(scalar,size,0);
         }
 
@@ -218,6 +247,19 @@ namespace DLS.Simulation
             return times;
         }
 
+        internal bool CanBatch => program.CanBatch;
+        internal int RunTicks(int count,ref int requests,out uint last)
+        {
+            for(int i=0;i<inputs.Length;i++) program[i+3]=inputs[i]=chip.InputPins[i].State;
+            var rng=Simulator.rng;
+            int done=program.RunTicks(Simulator.Burst,count,rng.table,ref rng.i,ref rng.j,ref requests,out last);
+            rng.draws+=done;
+            RanBurst |= program.BurstExecuted;
+            for(int i=0;i<outputs.Length;i++) chip.OutputPins[i].State=program[outputs[i]];
+            pending=true;
+            return done;
+        }
+
         public void Evaluate()
         {
             for(int i=0;i<inputs.Length;i++) program[i+3]=inputs[i]=chip.InputPins[i].State;
@@ -233,7 +275,7 @@ namespace DLS.Simulation
         {
             if(!pending) return;
             for(int i=0;i<inputs.Length;i++) (chip.InputPins[i].State,inputs[i])=(inputs[i],chip.InputPins[i].State);
-            view.Run();
+            (view ??= new PureProgram(chip)).Run();
             for(int i=0;i<inputs.Length;i++) (chip.InputPins[i].State,inputs[i])=(inputs[i],chip.InputPins[i].State);
             pending=false;
         }

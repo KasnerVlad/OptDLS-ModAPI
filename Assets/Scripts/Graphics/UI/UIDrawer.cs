@@ -70,7 +70,7 @@ namespace DLS.Graphics
 			else if (menuToDraw == MenuType.PulseEdit) PulseEditMenu.DrawMenu();
 			else
 			{
-				bool showSimPausedBanner = project.simPaused;
+				bool showSimPausedBanner = project.simPaused || project.IsOpening;
 				if (showSimPausedBanner) SimPausedUI.DrawPausedBanner();
 				if (project.chipViewStack.Count > 1) ViewedChipsBar.DrawViewedChipsBanner(project, showSimPausedBanner);
 			}

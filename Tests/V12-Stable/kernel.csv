@@ -1,0 +1,9 @@
+burst,width,first_ranks,idle_ranks,one_ranks,active_lanes
+False,2,2,0,2,2
+False,31,2,0,2,2
+False,63,2,0,2,2
+False,64,2,0,2,2
+True,2,2,0,2,2
+True,31,2,0,2,2
+True,63,2,0,2,2
+True,64,2,0,2,2

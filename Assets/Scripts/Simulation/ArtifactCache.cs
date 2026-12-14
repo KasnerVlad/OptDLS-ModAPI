@@ -137,7 +137,7 @@ namespace DLS.Simulation
 
         static readonly string Platform=Hash(new
         {
-            kernel=2, runtime=Environment.Version.ToString(), os=Environment.OSVersion.ToString(),
+            kernel=4, runtime=Environment.Version.ToString(), os=Environment.OSVersion.ToString(),
             cpu=Environment.GetEnvironmentVariable("PROCESSOR_IDENTIFIER"), cores=Environment.ProcessorCount, pointer=IntPtr.Size
         });
 

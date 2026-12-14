@@ -1,0 +1,2 @@
+Lazy LUT expansion matches full instance order, pins and RAM at ticks 103-201
+Rewire while loading discarded one obsolete plan, preserved input and executed one queued step

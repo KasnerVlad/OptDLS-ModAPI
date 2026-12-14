@@ -18,6 +18,7 @@ namespace DLS.Simulation
 		// ---- State ----
 		bool hasInputSinceLastInit;
 		bool isSmoothing;
+		internal bool Idle => !hasInputSinceLastInit && !isSmoothing;
 
 		public SimAudio()
 		{

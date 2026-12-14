@@ -59,7 +59,7 @@ namespace DLS.Kernel
 
     // Only pointers cross the Burst boundary. Managed and native paths share Evaluate.
     [BurstCompile]
-    public sealed unsafe class NativeLogic : IDisposable
+    public sealed unsafe partial class NativeLogic : IDisposable
     {
         NativeArray<Instruction> code;
         NativeArray<uint> slots;
@@ -95,6 +95,7 @@ namespace DLS.Kernel
                 slots=new NativeArray<uint>(signalCount,Allocator.Persistent);
                 code=new NativeArray<Instruction>(instructions,Allocator.Persistent);
                 if(groupCount>0) groups=new NativeArray<PackedWord>(groupCount,Allocator.Persistent);
+                CompileEvents(instructions,signalCount);
                 Live++;
             }
             catch { Release(); throw; }
@@ -103,7 +104,13 @@ namespace DLS.Kernel
         public uint this[int index]
         {
             get => slots[index];
-            set => slots[index]=value;
+            set
+            {
+                if(slots[index]==value) return;
+                slots[index]=value;
+                if(tree.IsCreated)
+                    Bind().Notify(index,(Instruction*)code.GetUnsafeReadOnlyPtr(),groups.IsCreated ? (PackedWord*)groups.GetUnsafePtr() : null);
+            }
         }
 
         public void Run(bool burst)
@@ -112,19 +119,22 @@ namespace DLS.Kernel
             var ops=(Instruction*)code.GetUnsafeReadOnlyPtr();
             var state=(uint*)slots.GetUnsafePtr();
             var words=groups.IsCreated ? (PackedWord*)groups.GetUnsafePtr() : null;
-            if(burst) BurstExecuted=Dispatch(ops,count,state,words)!=0;
-            else { Evaluate(ops,count,state,words); BurstExecuted=false; }
+            var frontier=Bind();
+            if(burst) BurstExecuted=Dispatch(ops,count,state,words,&frontier)!=0;
+            else { Evaluate(ops,count,state,words,&frontier); BurstExecuted=false; }
+            LastRanks=frontier.Ranks;
+            LastLanes=frontier.Lanes;
         }
 
         [BurstDiscard]
         static void Managed(ref int value) => value=0;
 
         [BurstCompile(CompileSynchronously=true)]
-        static int Dispatch(Instruction* ops,int length,uint* state,PackedWord* words)
+        static int Dispatch(Instruction* ops,int length,uint* state,PackedWord* words,Frontier* frontier)
         {
             int native=1;
             Managed(ref native);
-            Evaluate(ops,length,state,words);
+            Evaluate(ops,length,state,words,frontier);
             return native;
         }
 
@@ -135,8 +145,14 @@ namespace DLS.Kernel
             return 0;
         }
 
-        static void Evaluate(Instruction* ops,int length,uint* state,PackedWord* words)
+        static void Evaluate(Instruction* ops,int length,uint* state,PackedWord* words,Frontier* frontier)
         {
+            if(frontier->Depth>0)
+            {
+                RunEvents(ops,state,words,frontier);
+                return;
+            }
+            frontier->Ranks=length;
             for(int i=0;i<length;i++)
             {
                 var op=ops[i];
@@ -173,6 +189,10 @@ namespace DLS.Kernel
 
         void Release()
         {
+            if(starts.IsCreated) starts.Dispose();
+            if(routes.IsCreated) routes.Dispose();
+            if(tree.IsCreated) tree.Dispose();
+            if(levels.IsCreated) levels.Dispose();
             if(groups.IsCreated) groups.Dispose();
             if(code.IsCreated) code.Dispose();
             if(slots.IsCreated) slots.Dispose();

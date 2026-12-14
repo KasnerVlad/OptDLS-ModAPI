@@ -1,0 +1,17 @@
+stage,scenario,first_tick,first_us,median_us,median_ordered_children,median_event_ops,median_links
+V12-Before,idle,99,5.300,4.0,0.0,57.5,162.5
+V12-Before,idle,100,31.700,35.8,0.0,58.0,163.5
+V12-Before,idle,101,54817.500,46047.5,220653.0,0.0,0.0
+V12-Before,idle,102,15937.900,12437.7,0.0,30610.0,56487.0
+V12-Before,drive,99,37.300,29.25,0.0,349.5,480.5
+V12-Before,drive,100,3404.700,3601.8,0.0,7232.5,8294.0
+V12-Before,drive,101,84850.000,41588.75,220653.0,0.0,0.0
+V12-Before,drive,102,10024.300,11522.15,0.0,30610.0,56487.0
+V12-Final-Order,idle,99,4.400,4.4,0.0,6.5,162.5
+V12-Final-Order,idle,100,37.600,38.75,0.0,7.0,163.5
+V12-Final-Order,idle,101,38.600,39.15,0.0,7.0,164.0
+V12-Final-Order,idle,102,35.500,37.9,0.0,8.0,164.0
+V12-Final-Order,drive,99,41.500,33.05,0.0,298.5,480.5
+V12-Final-Order,drive,100,4298.800,4128.0,0.0,7197.5,8294.0
+V12-Final-Order,drive,101,408.900,408.6,0.0,648.0,799.0
+V12-Final-Order,drive,102,187.700,136.1,0.0,193.0,330.0

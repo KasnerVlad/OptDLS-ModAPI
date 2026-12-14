@@ -13,7 +13,7 @@ using Debug = UnityEngine.Debug;
 
 namespace DLS.Game
 {
-	public class Project
+	public partial class Project
 	{
 		public enum SaveMode
 		{
@@ -121,6 +121,7 @@ namespace DLS.Game
 		public void RequestSteps()
 		{
 			Synchronize();
+			if (IsOpening) { budget.Request(description.RequestedSteps); queuedRequests += description.RequestedSteps; return; }
 			CaptureCommands();
 			journal?.Record("request", description.RequestedSteps);
 			budget.Request(description.RequestedSteps);
@@ -129,6 +130,7 @@ namespace DLS.Game
 		public void ExportReplay()
 		{
 			Synchronize();
+			if (IsOpening) return;
 			CaptureCommands();
 			if (journal == null) return;
 			try
@@ -178,7 +180,8 @@ namespace DLS.Game
 			}
 
 			inputPins = editModeChip.GetInputPins();
-			if (runningBatch)
+			if (IsOpening) RefreshOpening();
+			if (runningBatch || IsOpening)
 			{
 				publicationRequested = true;
 				// Give interactive pins immediate visual feedback even when the
@@ -198,6 +201,7 @@ namespace DLS.Game
 
 		void PublishView()
 		{
+			if (IsOpening) return;
 			publicationRequested = false;
 			Simulator.ApplyModifications();
 			foreach (var view in chipViewStack) Simulator.Plan?.RestoreVisible(view.SimChip);
@@ -229,13 +233,15 @@ namespace DLS.Game
 			Synchronize();
 			if (chipLibrary.TryGetChipDescription(subchip.Description.Name, out ChipDescription description))
 			{
-				SimChip simChipToView = ViewedChip.SimChip.GetSubChipFromID(subchip.ID);
-
 				DevChipInstance viewChip = DevChipInstance.LoadFromDescriptionTest(description, chipLibrary).devChip;
-				viewChip.SetSimChip(simChipToView);
-				Simulator.Plan?.RestoreVisible(simChipToView);
-				simChipToView.IndexView();
-				viewChip.UpdateStateFromSim(simChipToView, true);
+				viewChip.ViewOwner = subchip.ID;
+				if (!IsOpening)
+				{
+					var child = ViewedChip.SimChip.GetSubChipFromID(subchip.ID);
+					viewChip.SetSimChip(child);
+					Simulator.Plan?.RestoreVisible(child);
+					viewChip.UpdateStateFromSim(child, true);
+				}
 
 				controller.CancelEverything();
 				chipViewStack.Push(viewChip);
@@ -361,9 +367,9 @@ namespace DLS.Game
 					SaveFromDescription(descNew);
 				}
 
-				SimChip simChip = Simulator.BuildSimChip(devChip.LastSavedDescription, chipLibrary);
-				devChip.SetSimChip(simChip);
 				SetNewActiveDevChip(devChip);
+				if (debug_runSimMainThread) devChip.SetSimChip(Simulator.BuildSimChip(devChip.LastSavedDescription,chipLibrary));
+				else RefreshOpening();
 			}
 			else
 			{
@@ -374,6 +380,7 @@ namespace DLS.Game
 		internal void SetNewActiveDevChip(DevChipInstance devChip)
 		{
 			Synchronize();
+			opening = null;
 			editModeChip = devChip;
 			inputPins = devChip.GetInputPins();
 			chipViewStack.Clear();
@@ -390,8 +397,8 @@ namespace DLS.Game
 		public void NotifyKeyChipBindingChanged(SubChipInstance keyChip, char newKey)
 		{
 			Synchronize();
-			SimChip simChip = rootSimChip.GetSubChipFromID(keyChip.ID);
-			Simulator.Configure(simChip, new uint[] { newKey });
+			SimChip simChip = rootSimChip?.GetSubChipFromID(keyChip.ID);
+			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, new uint[] { newKey });
 			keyChip.SetKeyChipActivationChar(newKey);
 		}
 
@@ -399,8 +406,8 @@ namespace DLS.Game
 		public void NotifyPulseWidthChanged(SubChipInstance chip, uint widthNew)
 		{
 			Synchronize();
-			SimChip simChip = rootSimChip.GetSubChipFromID(chip.ID);
-			Simulator.Configure(simChip, new[] { widthNew });
+			SimChip simChip = rootSimChip?.GetSubChipFromID(chip.ID);
+			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, new[] { widthNew });
 			chip.InternalData[0] = widthNew;
 		}
 
@@ -408,15 +415,15 @@ namespace DLS.Game
 		public void NotifyRomContentsEdited(SubChipInstance romChip)
 		{
 			Synchronize();
-			SimChip simChip = rootSimChip.GetSubChipFromID(romChip.ID);
-			Simulator.Configure(simChip, (uint[])romChip.InternalData.Clone());
+			SimChip simChip = rootSimChip?.GetSubChipFromID(romChip.ID);
+			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, (uint[])romChip.InternalData.Clone());
 		}
 
 		public void NotifyLEDColourChanged(SubChipInstance ledChip, uint colIndex)
 		{
 			Synchronize();
-			SimChip simChip = rootSimChip.GetSubChipFromID(ledChip.ID);
-			Simulator.Configure(simChip, new[] { colIndex });
+			SimChip simChip = rootSimChip?.GetSubChipFromID(ledChip.ID);
+			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, new[] { colIndex });
 			ledChip.InternalData[0] = colIndex;
 		}
 
@@ -456,7 +463,7 @@ namespace DLS.Game
 			{
 				// Remove any instances of the deleted chip from the active chip
 				ViewedChip.DeleteSubchipsByName(chipToDeleteName);
-				if (simReloadRequired)
+				if (simReloadRequired && !IsOpening)
 				{
 					ViewedChip.RebuildSimulation();
 				}
@@ -605,9 +612,11 @@ namespace DLS.Game
 			description.Prefs_SimPaused = true;
 			Simulator.ApplyModifications();
 			Simulator.Reset(description.DeterministicSeed);
-			rootSimChip.Restart();
+			rootSimChip?.Restart();
+			if (IsOpening) { opening = null; RefreshOpening(); }
 			CompletedTick = 0;
 			budget = new TickBudget();
+			queuedRequests=0;
 			recording=false;
 			simPausedSingleStepCounter = 0;
 			advanceSingleSimStep = false;
@@ -615,7 +624,12 @@ namespace DLS.Game
 
 		public void NotifyExit()
 		{
-			using (EnterFrame()) simThreadActive = false;
+			using (EnterFrame())
+			{
+				simThreadActive = false;
+				opening = null;
+				preparedLibrary = null;
+			}
 			if (!Monitor.IsEntered(Boundary)) JoinIfStopped();
 		}
 
@@ -641,13 +655,35 @@ namespace DLS.Game
 					try
 					{
 						Simulator.ApplyModifications();
-						if (rootSimChip == null) { Monitor.Wait(Boundary); continue; }
+						if (IsOpening)
+						{
+							if (opening == null || !opening.Current(this) || opening.Failed) Monitor.Wait(Boundary);
+							else BuildOpening(opening);
+							continue;
+						}
 						Simulator.stepsPerClockTransition = Math.Max(0, stepsPerClockTransition);
 						Simulator.Model = description.Propagation;
 						Simulator.Pack = description.ExperimentalPack64;
-						if (Simulator.Prepare(rootSimChip)) budget.Suspend();
+						if (!Simulator.IsPrepared(rootSimChip))
+						{
+							// UI edits are queued while the worker owns the mutable graph.
+							// Re-enter through ApplyModifications before taking the first step.
+							var rebuilding=rootSimChip;
+							runningBatch=true;
+							Monitor.Exit(Boundary);
+							try { Simulator.Prepare(rebuilding); }
+							finally
+							{
+								Monitor.Enter(Boundary);
+								runningBatch=false;
+								Monitor.PulseAll(Boundary);
+							}
+							budget.Suspend();
+							continue;
+						}
 						SimKeyboardHelper.Keys = pendingKeys;
 						CaptureCommands();
+						if (queuedRequests>0) { if (recording) journal.Record("request",queuedRequests); queuedRequests=0; }
 						double now = timer.Elapsed.TotalSeconds;
 						int count = budget.Poll(description.Pace, targetTicksPerSecond, simPaused, now-previous);
 						previous = now;
