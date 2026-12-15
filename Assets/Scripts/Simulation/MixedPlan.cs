@@ -15,9 +15,17 @@ namespace DLS.Simulation
         {
             Mixed=null;
             if(!MixedEnabled || order!=null || OrderedExtension || root.IsBuiltin ||
-               root.SubChips.Length is 0 or >63 || root.Template?.Pure==true) return;
-            foreach(var child in root.SubChips)
-                if(!MixedPlan.Eligible(child)) return;
+               root.SubChips.Length ==0 || root.Template?.Pure==true) return;
+            bool nested=false;
+            foreach(var op in code)
+            {
+                if(op.Resolve!=null) continue;
+                if(op.Boundary) { nested|=op.Chip!=root; continue; }
+                if(!MixedPlan.Eligible(op.Chip)) return;
+            }
+            // Conflicting routes across a hierarchical snapshot have multiple
+            // resolution phases. Keep those in EventPlan.
+            if(snapshot && nested && conflicts.Count!=0) return;
             Mixed=new MixedPlan(root,snapshot);
         }
 
@@ -39,7 +47,7 @@ namespace DLS.Simulation
     }
 
     // Binding is specific to the execution order chosen on the initial tick.
-    // The compact path handles one frontier word with no hierarchical routes.
+    // Entry and exit operations preserve the ordered custom-chip pin transfers.
     internal sealed class MixedPlan
     {
         readonly SimChip[] nodes;
@@ -76,43 +84,70 @@ namespace DLS.Simulation
         internal MixedPlan(SimChip root,bool snapshot)
         {
             this.snapshot=snapshot;
-            nodes=new SimChip[root.SubChips.Length+1];
+            var sequence=new List<(SimChip chip,bool exit)>{(root,false)};
+            void Emit(SimChip parent)
+            {
+                for(int j=0;j<parent.SubChips.Length;j++)
+                {
+                    var child=parent.SubChips[snapshot?j:parent.SubChips.Length-1-j];
+                    sequence.Add((child,false));
+                    if(child.IsBuiltin) continue;
+                    Emit(child);
+                    if(!snapshot) sequence.Add((child,true));
+                }
+            }
+            Emit(root);
+            nodes=sequence.Select(o=>o.chip).ToArray();
             gates=new Gate[nodes.Length];
-            nodes[0]=root;
             var map=new Dictionary<SimPin,(int index,int rank)>();
             var list=new List<SimPin>();
             int words=0;
             for(int i=0;i<nodes.Length;i++)
             {
-                if(i!=0) nodes[i]=root.SubChips[snapshot?i-1:nodes.Length-1-i];
                 var chip=nodes[i];
                 ref var g=ref gates[i];
-                g.Op=i==0?Kind.Inputs:Opcode(chip);
+                g.Op=i==0 || !chip.IsBuiltin ? Kind.Inputs:Opcode(chip);
+                if(sequence[i].exit)
+                {
+                    foreach(var p in chip.OutputPins) map[p]=(map[p].index,i);
+                    continue;
+                }
+                int rank=snapshot && !chip.IsBuiltin ? 0 : i;
                 g.Input=list.Count;
-                foreach(var p in chip.InputPins) { map.Add(p,(list.Count,i)); list.Add(p); }
+                foreach(var p in chip.InputPins) { map.Add(p,(list.Count,rank)); list.Add(p); }
                 g.Output=list.Count;
                 foreach(var p in chip.OutputPins) { map.Add(p,(list.Count,0)); list.Add(p); }
                 g.Memory=words;
                 words+=g.Op==Kind.Ram?257:g.Op==Kind.Pulse?3:0;
-                if(g.Op is Kind.Clock or Kind.Pulse or Kind.Callback) mandatory|=1UL<<i;
             }
             pins=list.ToArray();
             slots=new Slot[pins.Length];
             memory=new uint[Math.Max(1,words)];
             var routes=new List<Edge>();
             var conflicts=snapshot?new List<Edge>():null;
-            for(int i=0;i<nodes.Length;i++)
+            void Route(int i,SimPin p)
             {
-                gates[i].Start=routes.Count;
-                foreach(var p in i==0?root.InputPins:nodes[i].OutputPins)
                 foreach(var target in p.ConnectedTargetPins)
                 {
                     var dest=map[target];
                     bool conflict=target.numInputConnections>1;
-                    if(conflict && i>0 && !snapshot) mandatory|=1UL<<i;
+                    if(conflict && i>0 && !snapshot) gates[i].Mandatory=1;
                     var group=snapshot && conflict?conflicts:routes;
                     group.Add(new Edge { From=map[p].index,To=dest.index,Rank=dest.rank,Conflict=conflict });
+                    if(snapshot && dest.rank==0 && target.parentChip!=root)
+                        Route(i,target);
                 }
+            }
+            for(int i=0;i<nodes.Length;i++)
+            {
+                gates[i].Start=routes.Count;
+                if(gates[i].Op is Kind.Clock or Kind.Pulse or Kind.Callback) gates[i].Mandatory=1;
+                if(!snapshot || i==0 || nodes[i].IsBuiltin)
+                {
+                    bool entry=i==0 || !nodes[i].IsBuiltin && !sequence[i].exit;
+                    foreach(var p in entry ? nodes[i].InputPins : nodes[i].OutputPins) Route(i,p);
+                }
+                if(i<64 && gates[i].Mandatory!=0) mandatory|=1UL<<i;
                 gates[i].End=routes.Count;
             }
             // Each producer owns a range of single-driver routes. Snapshot
@@ -155,7 +190,7 @@ namespace DLS.Simulation
             var rng=Simulator.rng;
             var state=new Cursor { Count=nodes.Length,Routes=edges.Length,Limit=limit,
                 Tick=Simulator.simulationFrame,Period=Simulator.stepsPerClockTransition,Keys=SimKeyboardHelper.Keys,
-                Always=mandatory,Next=(ulong.MaxValue>>(64-nodes.Length))&~1UL,
+                Always=mandatory,Next=nodes.Length>64?0:(ulong.MaxValue>>(64-nodes.Length))&~1UL,
                 I=rng.i,J=rng.j,Snapshot=snapshot?1:0 };
             long draws=rng.draws;
             do

@@ -1,0 +1,1 @@
+﻿D:\OptDLS-ModAPI\Builds\Candidate\Sim.exe -batchmode -nographics -simTests "D:\OptDLS-ModAPI\Tests\V14-Widths" -chips "D:\OptDLS-ModAPI\Tests\V14-IdleFinal\scratch\Projects\32-bit Computer\Chips" -divCost "D:\OptDLS-ModAPI\Tests\V14-DivF\pairs.bin" -reorder -denseWidth 16 -logFile "D:\OptDLS-ModAPI\Logs\V14-Widths.log"

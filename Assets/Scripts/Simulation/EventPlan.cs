@@ -23,6 +23,7 @@ namespace DLS.Simulation
             internal bool[] Choices;
             internal bool DeliveryOnly,Reusable,RequiresTick;
             internal uint[] Previous;
+            internal List<Bus> Closing;
 
         }
 
@@ -36,7 +37,7 @@ namespace DLS.Simulation
         readonly Region[] regions;
         readonly List<LogicBlock> native=new();
         readonly Dictionary<SimChip,LogicBlock.VisibleLevel> visible=new();
-        readonly uint[] external;
+        uint[] external;
         readonly Op single;
         readonly List<Op> conflicts = new();
         int commitCount, period = -1;
@@ -45,6 +46,7 @@ namespace DLS.Simulation
         public long Executed, Partial, Full, Links;
         public int Count => code.Length;
         internal bool OrderedExtension { get; private set; }
+        internal string LayoutStats => $"{native.Count},{native.Sum(b=>b.VectorLanes)},{native.Sum(b=>b.DirectReads)},{native.Sum(b=>b.SharedReads)}";
         public bool Packed => native.Any(block=>block.Packed);
         public EventPlan(SimChip root, bool snapshot,Action checkpoint=null)
         {
@@ -148,6 +150,7 @@ namespace DLS.Simulation
             {
                 Op op=code[i];
                 op.TimerId=op.Rank=i;
+                if(snapshot && !op.Boundary && op.Chip!=null) op.Chip.Entry=i;
                 var extension=op.Chip?.Template?.Extension;
                 op.RequiresTick=op.Chip?.ChipType==ChipType.Buzzer || extension?.NeedsTick(op.Chip)==true;
                 if(extension?.Ordered(op.Chip)==true) OrderedExtension=true;
@@ -170,6 +173,7 @@ namespace DLS.Simulation
                (code[0].Native!=null || code[0].Region!=null &&
                 (!snapshot || root.Template.Table.delayTicks==1 && root.Template.Table.outputDelays==null)))
                 single=code[0];
+            BindBuses();
             if(snapshot) BindMixed();
             var layout=new Tree64Layout(code.Length);
             try
@@ -249,6 +253,7 @@ namespace DLS.Simulation
             current.MarkAll();
             calendar.Clear();
             BindSignals();
+            BindBuses();
             BindMixed();
         }
 
@@ -267,8 +272,11 @@ namespace DLS.Simulation
             return code[0].Native.RunTicks(count,active,ref requests,out last);
         }
 
-        public void Tick()
+        internal static bool InputEvents=true;
+        internal bool CanFreezeInputs => noCallbacks;
+        public void Tick(bool frozen=false)
         {
+            frozen &= noCallbacks;
             if(single!=null)
             {
                 bool changed=!current.Empty;
@@ -289,6 +297,7 @@ namespace DLS.Simulation
                 return;
             }
             if(Simulator.canDynamicReorderThisFrame) order?.Update();
+            if(!frozen)
             for(int i=0;i<external.Length;i++)
             {
                 var p=root.InputPins[i];
@@ -307,15 +316,22 @@ namespace DLS.Simulation
                 foreach(var op in clocks) current.Mark(op.Rank);
             }
             calendar.Wake(Simulator.simulationFrame,current,timerRanks);
-            foreach(var op in recurrent)
+            foreach(var op in required)
             {
                 op.DeliveryOnly=Simulator.FastConflicts && !op.RequiresTick && !current.Contains(op.Rank);
                 current.Mark(op.Rank);
             }
+            if(compiledBuses) PrepareBuses();
+            if(Quiet && current.Empty && conflicts.Count==0 && next.Empty)
+            {
+                QuietTicks++;
+                return;
+            }
             foreach(var op in conflicts)
             {
                 for(int i=0;i<op.Choices.Length;i++) op.Choices[i]=Simulator.RandomBool();
-                current.Mark(op.Rank);
+                if(!EventBuses || !Simulator.FastConflicts || !op.Reusable) current.Mark(op.Rank);
+                else ReusedResolutions++;
             }
             Drain(false);
             if(snapshot)
@@ -342,7 +358,7 @@ namespace DLS.Simulation
                     if(op.DeliveryOnly)
                     {
                         op.DeliveryOnly=false;
-                        Deliver(op);
+                        if(compiledBuses) CloseBuses(op); else Deliver(op);
                         continue;
                     }
                     Executed++;
@@ -392,14 +408,19 @@ namespace DLS.Simulation
         {
             foreach(var pin in op.Write)
             {
-                if(!pin.DrivesConflict && pin.Sent && pin.SentValue==pin.State) continue;
+                if((!pin.DrivesConflict || compiledBuses) && pin.Sent && pin.SentValue==pin.State) continue;
                 bool changed=!pin.DrivesConflict || !pin.Sent || pin.SentValue!=pin.State;
                 pin.Sent=true;
                 pin.SentValue=pin.State;
                 foreach(var p in pin.ConnectedTargetPins)
                 {
                     Links++;
-                    if(p.Driver!=null)
+                    if(compiledBuses && p.numInputConnections>1)
+                    {
+                        Links--;
+                        QueueBus(buses[p.BusIndex],op.Rank);
+                    }
+                    else if(p.Driver!=null)
                     {
                         // A linked input has a fixed author. Keep its ABI field
                         // coherent on delivery, without touching metadata.
@@ -427,6 +448,7 @@ namespace DLS.Simulation
                     }
                 }
             }
+            if(compiledBuses) CloseBuses(op);
         }
 
         internal void RestoreVisible(SimChip c)

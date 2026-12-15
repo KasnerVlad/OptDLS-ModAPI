@@ -1,0 +1,13 @@
+local,tick,plan_reused,components,visited,relabelled,microseconds,hash
+False,3,False,6,,,1544.200,358ebdd5686c96a7
+False,100,False,6,,,38.100,fd60000d71f1076a
+False,101,False,6,,,216.000,112b880f891da48f
+False,102,False,7,,,16.300,75f57a1641bddd31
+False,200,False,6,,,15.400,390d5dfc89e1694f
+False,205,False,7,,,16.700,7b880b4dc3efba9a
+True,3,True,6,4,2,2089.800,358ebdd5686c96a7
+True,100,True,6,0,0,162.600,fd60000d71f1076a
+True,101,True,6,0,0,57.000,112b880f891da48f
+True,102,True,7,1,2,700.800,75f57a1641bddd31
+True,200,True,6,4,2,5.800,390d5dfc89e1694f
+True,205,True,7,1,2,6.300,7b880b4dc3efba9a

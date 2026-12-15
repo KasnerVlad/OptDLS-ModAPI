@@ -28,7 +28,9 @@ namespace DLS.Simulation
             restoreTime+=Stopwatch.GetTimestamp()-start;
             restores++;
         }
-        static int Duration => phase==0 ? 4 : phase==2 ? realTimeSeconds : 10;
+        static int unlimitedSeconds=10;
+        static bool unlimitedTrial=Array.IndexOf(Args,"-unlimitedTrial")>=0;
+        static int Duration => phase==3 ? unlimitedSeconds : phase==0 ? 4 : phase==2 ? realTimeSeconds : 10;
         internal static bool Enabled => Index>=0;
         static string Folder => Path.GetFullPath(Args[Index+1]);
         internal static string DataPath => Path.Combine(Folder,"scratch");
@@ -48,9 +50,55 @@ namespace DLS.Simulation
         static bool openingDone;
         static long chips,pinCount;
 
+        // Optional measurement without per-frame string formatting or file I/O.
+        // Drive and Latched run under Project.Boundary. A superseded level that
+        // the simulator never sampled stays explicitly unobserved in the CSV.
+        struct Command
+        {
+            internal long Sent, Applied, FirstTick, Visible;
+            internal uint Value;
+        }
+        struct Sample
+        {
+            internal int Phase, Frame, Rendered, Input, Restores, Collections;
+            internal long Tick, Published;
+            internal uint Pin;
+            internal double Seconds, Interval, Wait, Restore, Fps;
+            internal void Write() => csv.WriteLine($"{Names[Phase]},{Seconds:F6},{Frame},{Rendered},{Tick},{Interval:F4},{Wait:F4},{Input},{Published},{Pin},{Restores},{Restore:F4},{Fps:F2},{Collections}");
+        }
+        static Command[] commands;
+        static Sample[] samples;
+        static int sent, latched, visible, recorded;
+
+        internal static void Latched(SimPin[] pins,long completed)
+        {
+            if(latched==sent) return;
+            ref Command cmd=ref commands[sent-1];
+            if(pins.Length==0 || pins[0].State!=cmd.Value) throw new InvalidDataException("Input latch mismatch");
+            cmd.Applied=Stopwatch.GetTimestamp();
+            cmd.FirstTick=completed+1;
+            latched=sent;
+        }
+        static void WriteLatency()
+        {
+            using var stream=new StreamWriter(Path.Combine(Folder,"latency.csv"));
+            stream.WriteLine("sequence,value,requested_at,latched_at,first_tick,first_published_frame_at,frequency");
+            for(int i=0;i<sent;i++)
+            {
+                ref var c=ref commands[i];
+                stream.WriteLine($"{i+1},{c.Value},{c.Sent},{c.Applied},{c.FirstTick},{c.Visible},{Stopwatch.Frequency}");
+            }
+        }
+
         public static void Open(AudioState audio)
         {
             CultureInfo.CurrentCulture=CultureInfo.InvariantCulture;
+            EventPlan.Advance=Array.IndexOf(Args,"-serialPcg")<0;
+            EventPlan.InputEvents=Array.IndexOf(Args,"-noInputs")<0;
+            EventPlan.EventBuses=Array.IndexOf(Args,"-noBuses")<0;
+            EventPlan.Quiet=Array.IndexOf(Args,"-noQuiet")<0;
+            int end=Array.IndexOf(Args,"-frameUnlimitedSeconds");
+            if(end>=0) unlimitedSeconds=Math.Max(10,int.Parse(Args[end+1]));
             int duration=Array.IndexOf(Args,"-frameRealTimeSeconds");
             if(duration>=0) realTimeSeconds=Math.Max(10,int.Parse(Args[duration+1]));
             int rate=Array.IndexOf(Args,"-frameInputHz");
@@ -80,7 +128,12 @@ namespace DLS.Simulation
             if(Main.ActiveProject.ViewedChip.ChipName!=chip) throw new InvalidDataException(chip);
             File.WriteAllText(Path.Combine(Folder,"device.txt"),$"{Application.unityVersion} {SystemInfo.processorType} {SystemInfo.graphicsDeviceName} {SystemInfo.graphicsDeviceType} {settings.Propagation} pack={settings.ExperimentalPack64} seed={settings.DeterministicSeed} clock={settings.Prefs_SimStepsPerClockTick}");
             csv=new StreamWriter(Path.Combine(Folder,"frames.csv"));
-            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin,restore_calls,restore_ms,display_fps");
+            if(Array.IndexOf(Args,"-latency")>=0)
+            {
+                commands=new Command[(unlimitedSeconds+realTimeSeconds+30)*128];
+                samples=new Sample[commands.Length*2];
+            }
+            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin,restore_calls,restore_ms,display_fps,gc_count");
             phaseStart=previous=Stopwatch.GetTimestamp();
             Debug.Log("FRAME_TEST_READY");
         }
@@ -171,16 +224,23 @@ namespace DLS.Simulation
             var inputs=project.ViewedChip.GetInputPins();
             firstPin=inputs.Length==0 ? 0 : inputs[0].Pin.State;
             if(published>tick) throw new InvalidOperationException("Partial publication");
+            while(visible<latched && commands[visible].FirstTick<=published)
+            {
+                if(commands[visible].FirstTick!=0) commands[visible].Visible=stamp;
+                visible++;
+            }
             int next=(int)((stamp-phaseStart)*inputRate/Stopwatch.Frequency);
             if(phase>0 && next!=inputIndex)
             {
                 var pins=project.ViewedChip.GetInputPins();
                 if(pins.Length>0) pins[0].Pin.PlayerInputState^=1;
+                if(commands!=null && pins.Length>0)
+                    commands[sent++]=new Command { Sent=Stopwatch.GetTimestamp(), Value=pins[0].Pin.PlayerInputState };
                 inputIndex=next;
             }
             if(!PhaseComplete) return;
             project.description.Prefs_SimPaused=phase==3;
-            project.description.Pace=phase==2 ? SimulationPace.Unlimited : SimulationPace.RealTime;
+            project.description.Pace=phase==2 || unlimitedTrial ? SimulationPace.Unlimited : SimulationPace.RealTime;
             project.description.Prefs_SimTargetStepsPerSecond=phase==0 ? 1000 : 20000;
         }
 
@@ -192,7 +252,15 @@ namespace DLS.Simulation
             if(finished) return;
             double elapsed=(stamp-phaseStart)/(double)Stopwatch.Frequency;
             double ms=1000d/Stopwatch.Frequency;
-            csv.WriteLine($"{Names[phase]},{elapsed:F6},{Time.frameCount},{Time.renderedFrameCount},{tick},{(stamp-previous)*ms:F4},{waiting*ms:F4},{inputIndex},{published},{firstPin},{restores},{restoreTime*ms:F4},{Graphics.PreferencesMenu.FramesPerSecond:F2}");
+            var sample=new Sample
+            {
+                Phase=phase, Seconds=elapsed, Frame=Time.frameCount, Rendered=Time.renderedFrameCount,
+                Tick=tick, Interval=(stamp-previous)*ms, Wait=waiting*ms, Input=inputIndex,
+                Published=published, Pin=firstPin, Restores=restores, Restore=restoreTime*ms,
+                Fps=Graphics.PreferencesMenu.FramesPerSecond, Collections=GC.CollectionCount(0)
+            };
+            if(samples==null) sample.Write();
+            else samples[recorded++]=sample;
             previous=stamp;
             waiting=0;
             if(OpeningOnly && openingDone)
@@ -209,8 +277,14 @@ namespace DLS.Simulation
             Debug.Log($"FRAME_TEST {Names[phase]} {Screen.width}x{Screen.height} frame={Time.frameCount} tick={tick}");
             phaseStart=stamp;
             inputIndex=0;
+            if(unlimitedTrial && phase==0) { phase=3; return; }
             if(++phase<Names.Length) return;
             finished=true;
+            if(samples!=null)
+            {
+                for(int i=0;i<recorded;i++) samples[i].Write();
+                WriteLatency();
+            }
             csv.Dispose();
             Main.ActiveProject.NotifyExit();
             Debug.Log("FRAME_TEST_OK");

@@ -35,8 +35,10 @@ for directory in sys.argv[2:]:
         check(int(scalar["checks"]) == 70 * w and
               all(scalar[k] == burst[k] for k in ("groups", "changes", "checks")), f"tail mismatch {w}")
     conflicts = rows(extra / "conflicts.csv")
-    check(len(conflicts) == 6 and {(r["model"], int(r["drivers"])) for r in conflicts} ==
-          {(m, d) for m in ("SimpleDLS", "Snapshot") for d in (2, 3, 64)}, "missing conflict tests")
+    drivers={6:(2,3,64),10:(2,3,15,64,65),12:(1,2,3,15,64,65)}.get(len(conflicts))
+    check(drivers is not None,"unexpected driver coverage")
+    check(len(conflicts) == 2*len(drivers) and {(r["model"], int(r["drivers"])) for r in conflicts} ==
+          {(m, d) for m in ("SimpleDLS", "Snapshot") for d in drivers}, "missing conflict tests")
     for r in conflicts:
         check(int(r["ticks"]) == 205 and (r["model"] != "Snapshot" or int(r["reused"]) > 0),
               "conflict test incomplete")

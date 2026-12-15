@@ -1,0 +1,9 @@
+version,mode,phase,operations,wrong,tps,ops_s,fps
+Current,Pairs,1,1000,0,796.892,398.446,118.56
+Current,Pairs,2,1000,0,741.71,370.855,118.471
+Current,Hold,1,24,0,698.407,349.204,117.347
+Current,Hold,2,48,0,7450.64,7450.64,
+Previous,Pairs,1,1000,0,568.877,284.438,117.904
+Previous,Pairs,2,1000,482,553.407,276.704,118.509
+Previous,Hold,1,24,0,331.342,165.671,116.887
+Previous,Hold,2,48,27,5361.451,5361.451,

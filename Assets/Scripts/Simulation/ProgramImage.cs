@@ -10,7 +10,7 @@ namespace DLS.Simulation
     // persisted. No instance state or pointers are part of the image.
     internal sealed partial class ProgramImage
     {
-        const int Format=3, Limit=32*1024*1024;
+        const int Format=5, Limit=32*1024*1024;
         readonly string path;
         readonly Definition def;
         internal string LayoutPath => Path.ChangeExtension(path,"layout");
@@ -59,6 +59,7 @@ namespace DLS.Simulation
                 }
                 var routes=new int[def.Routes.Length][];
                 for(int i=0;i<routes.Length;i++) routes[i]=Verify(def.Routes[i]);
+                var bindings=Verify(def.Bindings);
                 TruthTable t=null;
                 if(data.ReadBoolean())
                 {
@@ -106,6 +107,7 @@ namespace DLS.Simulation
                 def.Table=t;
                 def.Order=order;
                 def.Routes=routes;
+                def.Bindings=bindings;
                 Hits++;
                 return true;
             }
@@ -115,6 +117,21 @@ namespace DLS.Simulation
         LogicBlock.Recipe ReadRecipe(BinaryReader reader,Action checkpoint)
         {
             int size=reader.ReadInt32(), groups=reader.ReadInt32(), count=reader.ReadInt32();
+            int rankCount=reader.ReadInt32();
+            if(rankCount<0 || rankCount>1000000 || rankCount!=0 && rankCount!=count-groups)
+                throw new InvalidDataException("Original rank count");
+            int[] ranks=null;
+            if(rankCount>0)
+            {
+                ranks=new int[rankCount];
+                var seen=new bool[rankCount];
+                for(int i=0;i<rankCount;i++)
+                {
+                    int rank=ranks[i]=reader.ReadInt32();
+                    if((uint)rank>=rankCount || seen[rank]) throw new InvalidDataException("Original rank");
+                    seen[rank]=true;
+                }
+            }
             int viewCount=reader.ReadInt32();
             int first=checked(3+def.Source.InputPins.Length);
             if(!def.Pure || def.Route || groups<0 || count<0 || count>1000000 || groups>count/3 ||
@@ -158,7 +175,7 @@ namespace DLS.Simulation
             var outputs=new int[def.Source.OutputPins.Length];
             for(int i=0;i<outputs.Length;i++)
                 if((uint)(outputs[i]=reader.ReadInt32())>=size) throw new InvalidDataException("Output slot");
-            return new LogicBlock.Recipe { Size=size, Groups=groups, Code=code, Outputs=outputs, ViewSlots=viewSlots,
+            return new LogicBlock.Recipe { OriginalRanks=ranks,Size=size, Groups=groups, Code=code, Outputs=outputs, ViewSlots=viewSlots,
                 Options=(Simulator.Pack,Simulator.Burst,LogicBlock.Simplify,LogicBlock.Fold,LogicBlock.Cse) };
         }
 
@@ -183,6 +200,7 @@ namespace DLS.Simulation
                 Write(def.Levels);
                 foreach(var p in def.Ports) Write(p);
                 foreach(var route in def.Routes) Write(route);
+                Write(def.Bindings);
                 var t=def.Table;
                 writer.Write(t!=null);
                 if(t!=null)
@@ -202,6 +220,7 @@ namespace DLS.Simulation
                     writer.Write(recipe.Size);
                     writer.Write(recipe.Groups);
                     writer.Write(recipe.Code.Length);
+                    Write(recipe.OriginalRanks??Array.Empty<int>());
                     Write(recipe.ViewSlots);
                     foreach(var op in recipe.Code)
                     {

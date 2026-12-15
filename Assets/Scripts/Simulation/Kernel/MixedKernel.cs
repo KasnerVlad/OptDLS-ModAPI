@@ -5,7 +5,7 @@ using Unity.Mathematics;
 
 namespace DLS.Kernel
 {
-    // A single word of runnable ranks. Rank zero represents external inputs.
+    // One inline word for small plans. Larger plans use three indexed bit trees.
     // Managed arrays are pinned for the duration of each synchronous call only.
     [BurstCompile]
     public sealed unsafe class MixedKernel
@@ -17,6 +17,7 @@ namespace DLS.Kernel
             public int Input, Output, Memory, Start, End, LastRead;
             public long Due;
             public ulong Key;
+            public byte Mandatory;
         }
         public struct Slot
         {
@@ -38,8 +39,15 @@ namespace DLS.Kernel
             public uint Pcg, Initial;
             public long Executed, Links;
             public int Snapshot, Routes;
+            internal int Front, Back, Commit, Depth, Required;
+            internal ulong* Bits;
+            internal int* Levels;
+            internal int* Forced;
         }
         readonly Gate[] gates;
+        readonly ulong[] bits;
+        readonly int[] forced;
+        readonly Tree64Layout layout;
         readonly Edge[] links;
         readonly byte[] choices;
         readonly Slot[] slots;
@@ -48,7 +56,7 @@ namespace DLS.Kernel
 
         public MixedKernel(Gate[] gates,Edge[] links,Slot[] slots,uint[] memory)
         {
-            if(gates.Length<2 || gates.Length>64 || gates[0].Op!=Kind.Inputs)
+            if(gates.Length<2 || gates[0].Op!=Kind.Inputs)
                 throw new ArgumentException("Mixed rank count");
             foreach(var g in gates)
             {
@@ -64,6 +72,11 @@ namespace DLS.Kernel
                     throw new ArgumentException("Invalid mixed route");
             this.gates=gates; this.links=links; this.slots=slots; this.memory=memory;
             choices=new byte[links.Length];
+            layout=new Tree64Layout(gates.Length);
+            bits=new ulong[checked(3*layout.Size)];
+            var required=new System.Collections.Generic.List<int>();
+            for(int i=1;i<gates.Length;i++) if(gates[i].Mandatory!=0) required.Add(i);
+            forced=required.ToArray();
         }
 
         public void Run(bool burst,ref Cursor state,int[] random,ref int stop)
@@ -73,6 +86,9 @@ namespace DLS.Kernel
                (uint)state.Resume>=gates.Length || state.Count<64 &&
                ((state.Ready|state.Next|state.Always|state.Dirty)>>state.Count)!=0)
                 throw new ArgumentException("Invalid continuation");
+            fixed(ulong* storage=bits)
+            fixed(int* offsets=layout.Offsets)
+            fixed(int* always=forced)
             fixed(Cursor* c=&state)
             fixed(Gate* ops=gates)
             fixed(Slot* values=slots)
@@ -82,8 +98,27 @@ namespace DLS.Kernel
             fixed(int* rng=random)
             fixed(int* request=&stop)
             {
+                if(c->Count>64)
+                {
+                    c->Bits=storage;
+                    c->Levels=offsets;
+                    c->Depth=layout.Offsets.Length;
+                    c->Forced=always;
+                    c->Required=forced.Length;
+                    if(c->Phase==0 && c->Done==0)
+                    {
+                        c->Front=0;
+                        c->Back=layout.Size;
+                        c->Commit=layout.Size*2;
+                        Array.Clear(bits,0,bits.Length);
+                        for(int i=1;i<c->Count;i++) Mark(c,c->Back,i);
+                    }
+                }
                 if(burst) BurstExecuted=Dispatch(c,ops,values,words,edges,decisions,rng,request)!=0;
                 else { Iterate(c,ops,values,words,edges,decisions,rng,request); BurstExecuted=false; }
+                c->Bits=null;
+                c->Levels=null;
+                c->Forced=null;
             }
         }
         [BurstDiscard] static void Managed(ref int flag) => flag=0;
@@ -94,6 +129,46 @@ namespace DLS.Kernel
             Managed(ref flag);
             Iterate(c,ops,v,mem,edges,choices,rng,stop);
             return flag;
+        }
+        static void Mark(Cursor* c,int start,int index)
+        {
+            for(int level=0;level<c->Depth;level++)
+            {
+                ref ulong word=ref c->Bits[start+c->Levels[level]+(index>>6)];
+                ulong old=word;
+                word|=1UL<<(index&63);
+                if(old!=0) break;
+                index>>=6;
+            }
+        }
+        static int Take(Cursor* c,int start)
+        {
+            if(c->Bits[start+c->Levels[c->Depth-1]]==0) return -1;
+            int rank=0;
+            for(int level=c->Depth-1;level>=0;level--)
+                rank=(rank<<6)+math.tzcnt(c->Bits[start+c->Levels[level]+rank]);
+            int index=rank;
+            for(int level=0;level<c->Depth;level++)
+            {
+                ref ulong word=ref c->Bits[start+c->Levels[level]+(index>>6)];
+                word&=word-1;
+                if(word!=0) break;
+                index>>=6;
+            }
+            return rank;
+        }
+        static int Pop(Cursor* c,bool commit)
+        {
+            if(c->Count>64) return Take(c,commit?c->Commit:c->Front);
+            ulong w=commit?c->Dirty:c->Ready;
+            if(w==0) return -1;
+            if(commit) c->Dirty=w&(w-1); else c->Ready=w&(w-1);
+            return math.tzcnt(w);
+        }
+        static void Changed(Cursor* c,int rank)
+        {
+            if(c->Count>64) Mark(c,c->Commit,rank);
+            else c->Dirty|=1UL<<rank;
         }
         static bool Draw(Cursor* c)
         {
@@ -115,7 +190,8 @@ namespace DLS.Kernel
             dst.Value=b;
             c->Links++;
             if(b==a || link.Rank==0) return;
-            if(link.Rank>rank) c->Ready|=1UL<<link.Rank;
+            if(c->Count>64) Mark(c,link.Rank>rank?c->Front:c->Back,link.Rank);
+            else if(link.Rank>rank) c->Ready|=1UL<<link.Rank;
             else c->Next|=1UL<<link.Rank;
         }
         static void Send(Cursor* c,Gate gate,int rank,Slot* v,Edge* edges)
@@ -156,8 +232,14 @@ namespace DLS.Kernel
                     rng[c->I]=x;
                     c->Initial=c->Pcg=(uint)x;
                     c->Tick++;
-                    c->Ready=c->Next|c->Always;
-                    c->Next=0;
+                    if(c->Count>64)
+                    {
+                        int top=c->Front;
+                        c->Front=c->Back;
+                        c->Back=top;
+                        for(int i=0;i<c->Required;i++) Mark(c,c->Front,c->Forced[i]);
+                    }
+                    else { c->Ready=c->Next|c->Always; c->Next=0; }
                     // Inputs stay frozen within the batch. Single-driver slots
                     // already hold the last commit after the first tick.
                     if(c->Snapshot!=0) Snapshot(c,v,edges,choices,c->Done==0?0:ops[c->Count-1].End,false);
@@ -167,16 +249,16 @@ namespace DLS.Kernel
                 else if(c->Resume!=0)
                 {
                     if(c->Snapshot==0) Send(c,ops[c->Resume],c->Resume,v,edges);
-                    else c->Dirty|=1UL<<c->Resume;
+                    else Changed(c,c->Resume);
                     c->Resume=0;
                 }
                 c->Callback=0;
-                while(c->Ready!=0)
+                int rank;
+                while((rank=Pop(c,false))>=0)
                 {
-                    int rank=math.tzcnt(c->Ready);
-                    c->Ready&=c->Ready-1;
                     ref var g=ref ops[rank];
                     c->Executed++;
+                    if(g.Op==Kind.Inputs) { Send(c,g,rank,v,edges); continue; }
                     if(g.Op==Kind.Callback) { c->Callback=c->Resume=rank; return; }
                     var input=v+g.Input;
                     var m=mem+g.Memory;
@@ -209,17 +291,16 @@ namespace DLS.Kernel
                             value=(ushort)m[address];
                             break;
                     }
-                    if(c->Snapshot!=0 && value!=v[g.Output].Value) c->Dirty|=1UL<<rank;
+                    if(c->Snapshot!=0 && value!=v[g.Output].Value) Changed(c,rank);
                     v[g.Output].Value=value;
                     if(c->Snapshot==0) Send(c,g,rank,v,edges);
                 }
                 if(c->Snapshot!=0)
                 {
                     // Commit only after all readers consumed the old values.
-                    while(c->Dirty!=0)
+                    while((rank=Pop(c,true))>=0)
                     {
-                        var gate=ops[math.tzcnt(c->Dirty)];
-                        c->Dirty&=c->Dirty-1;
+                        var gate=ops[rank];
                         for(int i=gate.Start;i<gate.End;i++) Transfer(c,v,edges[i],false,false,c->Count);
                     }
                     Snapshot(c,v,edges,choices,ops[c->Count-1].End,true);

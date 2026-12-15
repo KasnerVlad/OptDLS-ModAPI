@@ -6,8 +6,8 @@ namespace DLS.Simulation
 {
     internal sealed partial class EventPlan
     {
-        readonly LocalOrder order;
-        readonly int[] timerRanks;
+        LocalOrder order;
+        int[] timerRanks;
 
         void SetRank(Op op,int rank)
         {

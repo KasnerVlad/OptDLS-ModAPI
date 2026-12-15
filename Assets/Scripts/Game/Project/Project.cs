@@ -80,9 +80,11 @@ namespace DLS.Game
 		internal readonly struct FrameAccess : IDisposable
 		{
 			readonly object gate;
+			readonly Project project;
 
 			internal FrameAccess(Project owner)
 			{
+				project=owner;
 				gate = owner.Boundary;
 				Interlocked.Increment(ref owner.waitingForFrame);
 				try { Monitor.Enter(gate); }
@@ -91,8 +93,12 @@ namespace DLS.Game
 
 			public void Dispose()
 			{
-				Monitor.PulseAll(gate);
-				Monitor.Exit(gate);
+				try { project.inputChanges.Sample(project.inputPins); }
+				finally
+				{
+					Monitor.PulseAll(gate);
+					Monitor.Exit(gate);
+				}
 			}
 		}
 
@@ -102,6 +108,7 @@ namespace DLS.Game
 			if (!render) Synchronize();
 			return access;
 		}
+		readonly InputChanges inputChanges=new();
 		Thread simThread;
 		TickBudget budget = new();
 		readonly TickStats stats = new();
@@ -714,7 +721,7 @@ namespace DLS.Game
 						}
 						var root = rootSimChip;
 						var audio = audioState.simAudio;
-						Simulator.LatchInputs(root, inputPins);
+						Simulator.LatchInputs(root, inputPins, recording ? null : inputChanges);
 						runningBatch = true;
 						int completed;
 						Monitor.Exit(Boundary);

@@ -19,7 +19,7 @@ namespace DLS.Simulation
         PureProgram view;
         internal sealed class Recipe
         {
-            internal int[] Outputs, ViewSlots;
+            internal int[] Outputs, ViewSlots, OriginalRanks;
             internal Instruction[] Code;
             internal int Size,Groups;
             internal (bool,bool,bool,bool,bool) Options;
@@ -38,6 +38,9 @@ namespace DLS.Simulation
         internal static bool CollectCost;
         internal static long Calls,KernelTime,InputTime,Ranks,Lanes,Instructions,GroupCount;
 #endif
+        internal int VectorLanes => program.VectorLanes;
+        internal int SharedReads => program.SharedReads;
+        internal int DirectReads => program.DirectReads;
         internal bool Packed => program.GroupCount>0;
         internal static bool Simplify=true,Fold=true,Cse=true;
 
@@ -153,10 +156,11 @@ namespace DLS.Simulation
             }
             MapView(root,0);
             var scalar=ops.ToArray();
+            var ranks=LogicSchedule.Reorder && scalar.Length>=1024 ? LogicSchedule.Sort(scalar,3+inputs.Length,outputs,viewSlots) : null;
             Instruction[] chosen=scalar;
             program=Simulator.Pack ? SelectProgram(scalar,size,inputs.Length,root.Template,out chosen) : new NativeLogic(scalar,size,0);
             instructionCount=chosen.Length;
-            root.Template.Recipe=new Recipe { Outputs=outputs,ViewSlots=viewSlots,Code=chosen,Size=size,Groups=program.GroupCount,Options=options };
+            root.Template.Recipe=new Recipe { OriginalRanks=ranks,Outputs=outputs,ViewSlots=viewSlots,Code=chosen,Size=size,Groups=program.GroupCount,Options=options };
             Generated+=chosen.Length;
             root.Template.Image?.Save();
             program[0]=0xffff0000;
@@ -192,6 +196,7 @@ namespace DLS.Simulation
                     if(op.Kind>Logic.Xor || op.Kind!=scalar[i].Kind || op.A>=scalar[i].Dest || op.B>=scalar[i].Dest) break;
                     lanes++;
                 }
+                lanes=LogicSchedule.Width(lanes);
                 if(lanes>=8)
                 {
                     int a=Route(i,lanes,true), b=Route(i,lanes,false);

@@ -25,6 +25,7 @@ namespace DLS.Simulation
             var root=Simulator.BuildSimChip(library.GetChipDescription("32-bit DivF"),library);
             Simulator.Prepare(root);
             var plan=Simulator.Plan;
+            File.WriteAllText(folder+"/layout.csv","blocks,vector_lanes,direct_reads,shared_reads\n"+plan.LayoutStats+"\n");
             // Reorder the real graph first. Inspect several nested views
             // without a full replay, then compare to the inspection path.
             ulong VisibleHash(SimChip view)

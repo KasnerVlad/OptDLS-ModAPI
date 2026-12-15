@@ -22,6 +22,8 @@ namespace DLS.Simulation
         internal int[] Order, Levels, Components;
         internal Dictionary<(bool,bool,bool,bool),bool> Profiles;
         internal int[][] Ports, Routes;
+        internal int[] Bindings;
+        internal EventPlan.LinkImage WarmLinks;
         internal TruthTable Table;
         internal int Delay;
         internal int[] OutputDelays;
@@ -357,6 +359,7 @@ namespace DLS.Simulation
                 }
                 else depth[to]=0;
             }
+            def.Bindings=BuildBindings(def);
             var order=new List<int>();
             var queue=new Queue<int>();
             def.Levels=new int[n];
@@ -502,31 +505,66 @@ namespace DLS.Simulation
             }
         }
 
+        // Resolve the definition-local slot numbers once. Negative offsets
+        // select output pins. Each source owns a consecutive range of targets.
+        static int[] BuildBindings(Definition def)
+        {
+            if(def.Routes.Length==0) return Array.Empty<int>();
+            var ports=new (int owner,int offset)[def.Ports.Length];
+            int cursor=0;
+            for(int owner=-1;owner<def.Children.Length;owner++)
+            {
+                var source=owner<0?def.Source:def.Children[owner].Source;
+                for(int i=0;i<source.InputPins.Length;i++) ports[cursor++]=(owner,i);
+                for(int i=0;i<source.OutputPins.Length;i++) ports[cursor++]=(owner,~i);
+            }
+            int[] counts=new int[ports.Length];
+            int length=0;
+            foreach(var pair in def.Routes)
+                length=checked(length+(counts[pair[0]]++==0 ? 5 : 2));
+            var links=new int[length];
+            int pos=0;
+            for(int i=0;i<counts.Length;i++)
+            {
+                int n=counts[i];
+                if(n==0) continue;
+                links[pos++]=ports[i].owner;
+                links[pos++]=ports[i].offset;
+                links[pos++]=n;
+                counts[i]=pos;
+                pos+=2*n;
+            }
+            foreach(var pair in def.Routes)
+            {
+                ref int index=ref counts[pair[0]];
+                var target=ports[pair[1]];
+                links[index++]=target.owner;
+                links[index++]=target.offset;
+            }
+            return links;
+        }
+
+        static SimPin ResolvePin(SimChip root,SimChip[] children,int owner,int offset)
+        {
+            var node=owner<0 ? root : children[owner];
+            return offset<0 ? node.OutputPins[~offset] : node.InputPins[offset];
+        }
+
         static void Connect(Definition def,SimChip c,SimChip[] children)
         {
-            if(def.Routes is { Length: >0 })
+            var links=def.Bindings;
+            if(links==null) return;
+            for(int pos=0;pos<links.Length;)
             {
-                var slots=new SimPin[def.Ports.Length];
-                int offset=0;
-                void Bind(SimChip node)
+                var from=ResolvePin(c,children,links[pos],links[pos+1]);
+                int count=links[pos+2];
+                pos+=3;
+                var targets=from.ConnectedTargetPins=new SimPin[count];
+                for(int i=0;i<count;i++)
                 {
-                    foreach(var p in node.InputPins) slots[offset++]=p;
-                    foreach(var p in node.OutputPins) slots[offset++]=p;
-                }
-                Bind(c);
-                foreach(var child in children) Bind(child);
-                foreach(var pair in def.Routes)
-                {
-                    var from=slots[pair[0]];
-                    var to=slots[pair[1]];
-                    from.Fanout++;
+                    var to=targets[i]=ResolvePin(c,children,links[pos],links[pos+1]);
+                    pos+=2;
                     if(++to.numInputConnections==1 && to.isInput) to.parentChip.numConnectedInputs++;
-                }
-                foreach(var pair in def.Routes)
-                {
-                    var from=slots[pair[0]];
-                    if(from.ConnectedTargetPins.Length==0) from.ConnectedTargetPins=new SimPin[from.Fanout];
-                    from.ConnectedTargetPins[from.ConnectedTargetPins.Length-from.Fanout--]=slots[pair[1]];
                 }
             }
         }

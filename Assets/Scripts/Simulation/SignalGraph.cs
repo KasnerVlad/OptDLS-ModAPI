@@ -12,8 +12,34 @@ namespace DLS.Simulation
         internal int Components,FeedbackEdges,SharedSlots,Deliveries,ReusedResolutions;
         bool bound;
 
+        // Only a new, never-executed instance of the exact immutable opening
+        // definition can reuse this layout. Mutable edits copy before writing.
+        internal sealed class LinkImage
+        {
+            internal List<int>[] Edges;
+            internal int[] Components;
+            internal int Count,Feedback;
+            internal (int rank,int source,int target)[] Aliases;
+        }
+
         void LinkSignals(Action checkpoint)
         {
+            var template=checkpoint!=null && root.Template?.Interactive==true && order==null &&
+                Simulator.ShareSignals ? root.Template : null;
+            if(template?.WarmLinks is { } cached && cached.Edges.Length==code.Length)
+            {
+                for(int i=0;i<code.Length;i++) code[i].GraphId=i;
+                foreach(var (rank,source,target) in cached.Aliases)
+                {
+                    var p=code[rank].Write[source];
+                    aliases.Add((p,p.ConnectedTargetPins[target]));
+                }
+                Components=cached.Count;
+                FeedbackEdges=cached.Feedback;
+                if(LocalEnabled && code.Length>1 && code[0].Boundary)
+                    Graph=new EditableGraph(cached.Edges,cached.Components,Components,true);
+                return;
+            }
             var edges=new List<int>[code.Length];
             for(int i=0;i<edges.Length;i++) edges[i]=new List<int>();
             var pending=new Stack<SimPin>();
@@ -64,22 +90,31 @@ namespace DLS.Simulation
             // boundary whose delivery may be later than the producer's write.
             if(order!=null || !Simulator.ShareSignals) return;
             if(LocalEnabled && code.Length>1 && code[0].Boundary)
-                Graph=new EditableGraph(edges,component,Components);
+                Graph=new EditableGraph(edges,component,Components,template!=null);
+            var locations=template==null ? null : new List<(int,int,int)>();
             foreach(var op in code)
             {
                 if(op.Boundary && op.Chip!=root) continue;
-                foreach(var source in op.Write)
-                foreach(var target in source.ConnectedTargetPins)
+                for(int i=0;i<op.Write.Length;i++)
+                for(int j=0;j<op.Write[i].ConnectedTargetPins.Length;j++)
                 {
+                    var source=op.Write[i];
+                    var target=source.ConnectedTargetPins[j];
                     if(!target.isInput || target.numInputConnections!=1 ||
                        component[op.Rank]==component[target.Consumer]) continue;
                     var consumer=code[target.Consumer];
                     if(consumer.Boundary || !consumer.Chip.IsBuiltin) continue;
                     var kind=consumer.Chip.ChipType;
                     if(kind is ChipType.Nand or ChipType.TriStateBuffer || DefinitionCompiler.IsRoute(kind))
+                    {
                         aliases.Add((source,target));
+                        locations?.Add((op.Rank,i,j));
+                    }
                 }
             }
+            if(template!=null)
+                template.WarmLinks=new LinkImage { Edges=edges,Components=component,Count=Components,
+                    Feedback=FeedbackEdges,Aliases=locations.ToArray() };
         }
 
         void BindSignals()

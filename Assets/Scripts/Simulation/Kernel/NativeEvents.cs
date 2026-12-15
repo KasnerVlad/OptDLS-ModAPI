@@ -23,7 +23,8 @@ namespace DLS.Kernel
 
         struct Frontier
         {
-            public int* Starts,Levels;
+            public int* Starts,Levels,Left,Right;
+            public byte* Runs;
             public int Depth,Ranks,Lanes,ScanLength;
             public Route* Routes;
             public ulong* Tree;
@@ -68,7 +69,13 @@ namespace DLS.Kernel
             }
         }
 
-        Frontier Bind() => !tree.IsCreated ? default : new Frontier
+        Frontier Scan() => !run.IsCreated ? default : new Frontier
+        {
+            Left=(int*)left.GetUnsafeReadOnlyPtr(),Right=(int*)right.GetUnsafeReadOnlyPtr(),
+            Runs=(byte*)run.GetUnsafeReadOnlyPtr()
+        };
+
+        Frontier Bind() => !tree.IsCreated ? Scan() : new Frontier
         {
             Depth=levels.Length,Levels=(int*)levels.GetUnsafeReadOnlyPtr(),Tree=(ulong*)tree.GetUnsafePtr(),
             Starts=(int*)starts.GetUnsafeReadOnlyPtr(),Routes=(Route*)routes.GetUnsafeReadOnlyPtr()

@@ -9,14 +9,16 @@ namespace DLS.Simulation
     // wires have independent entries; deleting one must not delete the other.
     internal sealed class EditableGraph
     {
-        readonly List<int>[] forward;
+        List<int>[] forward;
+        bool shared;
         List<int>[] reverse;
-        readonly int[] component;
+        int[] component;
         readonly Dictionary<int,HashSet<int>> members=new();
         internal int Visited, Changed, Count;
 
-        internal EditableGraph(List<int>[] edges,int[] components,int count)
+        internal EditableGraph(List<int>[] edges,int[] components,int count,bool shared=false)
         {
+            this.shared=shared;
             forward=edges;
             component=components;
             Count=count;
@@ -50,9 +52,25 @@ namespace DLS.Simulation
             }
             return seen;
         }
+        internal void Replace(int source,List<int> targets)
+        {
+            // Keep multiplicities when two nested paths reach the same stage.
+            var delta=new Dictionary<int,int>();
+            foreach(int i in forward[source]) delta[i]=delta.GetValueOrDefault(i)-1;
+            foreach(int i in targets) delta[i]=delta.GetValueOrDefault(i)+1;
+            foreach(var pair in delta)
+                for(int n=0;n<Math.Abs(pair.Value);n++) Edit(source,pair.Key,pair.Value>0);
+        }
+
         internal void Edit(int a,int b,bool adding)
         {
             Visited=Changed=0;
+            if(shared)
+            {
+                component=(int[])component.Clone();
+                forward=forward.Select(row=>new List<int>(row)).ToArray();
+                shared=false;
+            }
             if(reverse==null) Index();
             int ca=component[a], cb=component[b];
             if(adding)
@@ -109,26 +127,137 @@ namespace DLS.Simulation
         internal int LocalChanges;
         internal string EditFallback;
         internal static bool LocalEnabled=true;
+        // Ports on an expanded root retain their two existing boundary ranks.
+        // Connected pins must first go through the ordinary wire deletion path.
+        internal bool TryPort(SimChip chip,SimPin added,int removed)
+        {
+            if(!LocalEnabled || chip!=root || single!=null || OrderedExtension || order!=null ||
+               code.Length<2 || ReferenceEquals(root.InputPins,root.OutputPins)) return false;
+            var entry=Array.Find(code,o=>o.Chip==root && o.Boundary && o.Write==root.InputPins);
+            var exit=Array.Find(code,o=>o.Chip==root && o.Boundary && o.Write==root.OutputPins);
+            if(entry==null || exit==null) return false;
+            if(added!=null) root.AddPin(added,added.isInput);
+            else
+            {
+                var pin=root.InputPins.Concat(root.OutputPins).FirstOrDefault(p=>p.ID==removed);
+                if(pin==null || pin.ConnectedTargetPins.Length!=0 || pin.numInputConnections!=0) return false;
+                root.RemovePin(removed);
+            }
+            entry.Read=entry.Write=root.InputPins;
+            exit.Read=exit.Write=root.OutputPins;
+            if(added!=null) added.Consumer=added.isInput?entry.Rank:exit.Rank;
+            external=new uint[root.InputPins.Length];
+            current.Mark(entry.Rank);
+            current.Mark(exit.Rank);
+            Mixed=null;
+            LocalChanges++;
+            return true;
+        }
+
+        // The reverse index is needed only for structural edits that cross
+        // custom-chip boundaries. Ordinary delivery never walks it.
+        Dictionary<SimPin,List<(Op writer,SimPin output)>> upstream;
+        HashSet<Op> Writers(Op producer,SimPin source)
+        {
+            var found=new HashSet<Op>();
+            if(!producer.Boundary) { found.Add(producer); return found; }
+            if(producer.Chip==root) return found;
+            if(upstream==null)
+            {
+                upstream=new Dictionary<SimPin,List<(Op,SimPin)>>();
+                foreach(var op in code)
+                foreach(var pin in op.Write)
+                foreach(var target in pin.ConnectedTargetPins)
+                {
+                    if(!code[target.Consumer].Boundary) continue;
+                    if(!upstream.TryGetValue(target,out var list)) upstream[target]=list=new List<(Op,SimPin)>();
+                    list.Add((op,pin));
+                }
+            }
+            var seen=new HashSet<SimPin>();
+            var work=new Stack<SimPin>();
+            work.Push(source);
+            while(work.Count>0)
+            {
+                var pin=work.Pop();
+                if(!seen.Add(pin) || !upstream.TryGetValue(pin,out var producers)) continue;
+                foreach(var pair in producers)
+                    if(pair.writer.Boundary) work.Push(pair.output);
+                    else found.Add(pair.writer);
+            }
+            return found;
+        }
+
+        List<int> Destinations(Op from)
+        {
+            var targets=new List<int>();
+            var seen=new HashSet<SimPin>();
+            var work=new Stack<SimPin>();
+            foreach(var p in from.Write)
+            {
+                seen.Clear();
+                work.Push(p);
+                while(work.Count>0)
+                    foreach(var pin in work.Pop().ConnectedTargetPins)
+                    {
+                        var op=code[pin.Consumer];
+                        if(!op.Boundary) targets.Add(op.GraphId);
+                        else if(seen.Add(pin)) work.Push(pin);
+                    }
+            }
+            return targets;
+        }
+
         internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding)
         {
             bool Reject(string reason) { EditFallback=reason; return false; }
-            if(!LocalEnabled || snapshot || Graph==null || order!=null || chip!=root ||
+            if(LocalEnabled && snapshot && chip==root && !OrderedExtension && single==null)
+            {
+                var input=chip.GetSimPinFromAddressWithChip(to).pin;
+                var output=chip.GetSimPinFromAddressWithChip(from).pin;
+                // A stage-to-stage wire cannot change the zero-delay route
+                // ordering. Do not move a stage write into the read phase.
+                if(output.parentChip!=root && input.parentChip!=root &&
+                    input.isInput && !output.isInput && input.numInputConnections==(adding?0:1) &&
+                    code[input.Consumer].Stage && code[output.parentChip.Entry].Stage &&
+                    code[input.Consumer].Chip==input.parentChip && code[output.parentChip.Entry].Chip==output.parentChip &&
+                    (adding || output.ConnectedTargetPins.Contains(input)))
+                {
+                    if(adding) chip.AddConnection(from,to);
+                    else chip.RemoveConnection(from,to);
+                    output.Sent=false;
+                    current.Mark(input.Consumer);
+                    current.Mark(output.parentChip.Entry);
+                    Mixed=null;
+                    LocalChanges++;
+                    EditFallback=null;
+                    return true;
+                }
+            }
+            if(!LocalEnabled || snapshot || Graph==null || chip!=root ||
                code.Length<2 || !code[0].Boundary || OrderedExtension)
                 return Reject("order, snapshot, opaque or collapsed root");
             var source=chip.GetSimPinFromAddressWithChip(from).pin;
             var target=chip.GetSimPinFromAddressWithChip(to).pin;
             var producer=source.parentChip==root?code[0]:code[source.parentChip.Entry];
             var consumer=code[target.Consumer];
-            if(source.parentChip==target.parentChip && source.parentChip!=root ||
-               producer.Boundary && source.parentChip!=root || consumer.Boundary && target.parentChip!=root)
-                return Reject("self wire or hierarchical route");
+            bool self=source.parentChip==target.parentChip && source.parentChip!=root;
+            bool nested=producer.Boundary && source.parentChip!=root || consumer.Boundary && target.parentChip!=root;
+            if(self && nested) return Reject("self-wire across a boundary");
+            var writers=nested?Writers(producer,source):null;
             if(!adding && !source.ConnectedTargetPins.Contains(target)) return Reject("missing route");
             int before=target.numInputConnections;
             Graph.Visited=Graph.Changed=0;
             if(adding) chip.AddConnection(from,to);
             else chip.RemoveConnection(from,to);
             if(target.numInputConnections==before) return Reject("rejected route");
-            if(!producer.Boundary && !consumer.Boundary)
+            if(nested)
+            {
+                upstream=null;
+                foreach(var op in writers) Graph.Replace(op.GraphId,Destinations(op));
+                Components=Graph.Count;
+            }
+            else if(!producer.Boundary && !consumer.Boundary)
             {
                 Graph.Edit(producer.GraphId,consumer.GraphId,adding);
                 Components=Graph.Count;
@@ -142,6 +271,17 @@ namespace DLS.Simulation
                         p.DrivesConflict=p.ConnectedTargetPins.Any(t=>t.numInputConnections>1);
                 recurrent=code.Where(o=>o.RequiresTick || o.Write.Any(p=>p.DrivesConflict)).ToArray();
             }
+            if(self || order!=null)
+            {
+                // Recreate the ordering preview, keeping existing operation IDs
+                // and queued timers. No stale shared pin crosses a new loop.
+                DetachSignals();
+                aliases.Clear();
+                if(timerRanks==null) timerRanks=Enumerable.Range(0,code.Length).ToArray();
+                root.Template=null;
+                order=new LocalOrder(this);
+            }
+            BindBuses();
             Mixed=null;
             LocalChanges++;
             EditFallback=null;

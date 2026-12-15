@@ -1,0 +1,1 @@
+﻿D:\OptDLS-ModAPI\Builds\Candidate\Sim.exe -batchmode -nographics -simTests "D:\OptDLS-ModAPI\Tests\V14-RetestSerial" -chips "D:\OptDLS-ModAPI\Tests\V14-IdleFinal\scratch\Projects\32-bit Computer\Chips" -orderProbe "32-bit ALU&Reg" -serialPcg -logFile "D:\OptDLS-ModAPI\Logs\V14-RetestSerial.log"

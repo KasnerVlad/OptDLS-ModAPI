@@ -50,7 +50,7 @@ namespace DLS.Simulation
             var audio=new SimAudio();
             var expected=new (ulong hash,uint pcg,long draws)[206];
             foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
-            foreach(int n in new[]{2,3,64})
+            foreach(int n in new[]{1,2,3,15,64,65})
             {
                 var circuit=new Circuit();
                 var first=circuit.Input(PinBitCount.Bit8);

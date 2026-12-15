@@ -95,6 +95,7 @@ namespace DLS.Kernel
                 slots=new NativeArray<uint>(signalCount,Allocator.Persistent);
                 code=new NativeArray<Instruction>(instructions,Allocator.Persistent);
                 if(groupCount>0) groups=new NativeArray<PackedWord>(groupCount,Allocator.Persistent);
+                BuildLayout(instructions);
                 CompileEvents(instructions,signalCount);
                 Live++;
             }
@@ -120,7 +121,7 @@ namespace DLS.Kernel
         {
             if(!scan || !tree.IsCreated || groups.IsCreated) return Bind();
             UnsafeUtility.MemClear(tree.GetUnsafePtr(),(long)tree.Length*sizeof(ulong));
-            return default;
+            return Scan();
         }
 
         public void Run(bool burst) => Run(burst,false);
@@ -164,6 +165,7 @@ namespace DLS.Kernel
                 return;
             }
             frontier->Ranks=length;
+            if(frontier->Runs!=null) { Dense(ops,length,state,frontier); return; }
             for(int i=0;i<length;i++)
             {
                 var op=ops[i];
@@ -200,6 +202,9 @@ namespace DLS.Kernel
 
         void Release()
         {
+            if(run.IsCreated) run.Dispose();
+            if(left.IsCreated) left.Dispose();
+            if(right.IsCreated) right.Dispose();
             if(starts.IsCreated) starts.Dispose();
             if(routes.IsCreated) routes.Dispose();
             if(tree.IsCreated) tree.Dispose();

@@ -104,14 +104,14 @@ namespace DLS.Simulation
             var desc=library.GetChipDescription(name);
             var audio=new SimAudio();
             using var csv=new StreamWriter(folder+"/order.csv") { AutoFlush=true };
-            csv.WriteLine("scenario,tick,us,ordered_children,event_ops,links,ranks,pcg,draws,hash");
+            csv.WriteLine("scenario,tick,us,ordered_children,event_ops,links,ranks,pcg,draws,hash,skipped,quiet,advanced,targets,opposing");
             foreach(bool idle in new[]{true,false})
             {
                 Simulator.Reset();
                 var root=Simulator.BuildSimChip(desc,library);
                 Simulator.Prepare(root);
                 var plan=Simulator.Plan;
-                var samples=new (long duration,long ordered,long ops,long links,uint pcg,long draws,ulong hash)[1003];
+                var samples=new (long duration,long ordered,long ops,long links,uint pcg,long draws,ulong hash,long skipped,long quiet,long advanced,int opposing)[1003];
                 for(int t=1;t<samples.Length;t++)
                 {
                     Drive(root,desc,idle ? 1 : t);
@@ -126,13 +126,13 @@ namespace DLS.Simulation
                         Simulator.RestoreViews();
                         hash=Digest(root,14695981039346656037UL);
                     }
-                    samples[t]=(dt,Simulator.OrderedChildren,plan.Executed-ops,plan.Links-links,Simulator.Pcg,Simulator.rng.draws,hash);
+                    samples[t]=(dt,Simulator.OrderedChildren,plan.Executed-ops,plan.Links-links,Simulator.Pcg,Simulator.rng.draws,hash,plan.SkippedLinks,plan.QuietTicks,plan.SkippedChoices,plan.RandomBuses);
                 }
                 string scenario=idle ? "idle":"drive";
                 for(int t=1;t<samples.Length;t++)
                 {
                     var s=samples[t];
-                    csv.WriteLine($"{scenario},{t},{s.duration*1e6/Stopwatch.Frequency:F3},{s.ordered},{s.ops},{s.links},{plan.Count},{s.pcg},{s.draws},{s.hash:x16}");
+                    csv.WriteLine($"{scenario},{t},{s.duration*1e6/Stopwatch.Frequency:F3},{s.ordered},{s.ops},{s.links},{plan.Count},{s.pcg},{s.draws},{s.hash:x16},{s.skipped},{s.quiet},{s.advanced},{plan.BusCount},{s.opposing}");
                 }
             }
             Simulator.Reset();

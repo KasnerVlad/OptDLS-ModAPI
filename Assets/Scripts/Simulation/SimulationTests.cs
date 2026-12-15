@@ -37,6 +37,15 @@ namespace DLS.Simulation
         {
             CultureInfo.CurrentCulture = CultureInfo.InvariantCulture;
             var args = Environment.GetCommandLineArgs();
+            LogicSchedule.Reorder=!args.Contains("-originalOrder");
+            int width=Array.IndexOf(args,"-denseWidth");
+            DLS.Kernel.NativeLogic.DenseWidth=width<0?16:int.Parse(args[width+1]);
+            width=Array.IndexOf(args,"-packWidth");
+            LogicSchedule.PackWidth=width<0?64:int.Parse(args[width+1]);
+            EventPlan.Advance=!args.Contains("-serialPcg");
+            EventPlan.Quiet=!args.Contains("-noQuiet");
+            EventPlan.InputEvents=!args.Contains("-noInputs");
+            EventPlan.EventBuses=!args.Contains("-noBuses");
             int index = Array.IndexOf(args, "-simTests");
             folder = index < 0 ? "Tests/Editor" : args[index+1];
             Directory.CreateDirectory(folder);
@@ -53,6 +62,18 @@ namespace DLS.Simulation
                 File.WriteAllLines(folder+"/inputs.sha256", paths.Select(p=>BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(p))).Replace("-","").ToLowerInvariant()+" "+Path.GetFileName(p)));
             library.CacheDirectory=folder+"/cache";
             library.InvalidatePlans();
+            if(args.Contains("-quiet14"))
+            {
+                CheckActivity14();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-verify14"))
+            {
+                Verify14();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             int costIndex=Array.IndexOf(args,"-divCost");
             if(costIndex>=0)
             {

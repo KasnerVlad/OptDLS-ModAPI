@@ -1,0 +1,1 @@
+﻿D:\OptDLS-ModAPI\Builds\Simulation\Sim.exe -batchmode -nographics -simTests "D:\OptDLS-ModAPI\Tests\V14-BusStudy" -chips "D:\OptDLS-ModAPI\Tests\V14-IdleFinal\scratch\Projects\32-bit Computer\Chips" -orderProbe "32-bit ALU&Reg" -advance -logFile "D:\OptDLS-ModAPI\Logs\V14-BusStudy.log"

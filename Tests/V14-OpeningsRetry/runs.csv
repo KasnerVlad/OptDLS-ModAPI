@@ -1,0 +1,3 @@
+﻿"trial","phase","kind","load_project_ms","first_update_ms","ready_ms","frames_while_loading","compile_ms","bind_ms","plan_ms","discarded","binary_hits","reused_graphs","accepted_ms","echo_ms","step_published_ms","step_tick","sim_chips","sim_pins","graph_hits","graph_builds","generated_ops","restored_blocks"
+"1","cold","opening","306.980","347.689","1207.501","101","482.235","200.885","211.344","0","0","0","348.084","8.734","50.578","1","170249","504294","0","8","25905","0"
+"1","cold","reopen","1.470","7.448","355.524","40","0.003","282.849","63.668","0","0","1","7.448","11.323","77.467","2","168845","500204","0","8","25905","2"

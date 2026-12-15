@@ -103,7 +103,7 @@ namespace DLS.Simulation
 					if (done > 0) break;
 					throw new InvalidOperationException("Simulation reached the 64-bit tick limit.");
 				}
-				RunSimulationStep(root, inputs, audio);
+				Step(root, inputs, audio,done>0 && inputs==null && EventPlan.InputEvents);
 				done++;
 				// Yield only at a completed logical tick. The caller debits
 				// exactly 'done', including in deterministic mode.
@@ -140,20 +140,35 @@ namespace DLS.Simulation
 
 		// The UI owns DevPinInstance. Latch player inputs once while it is
 		// excluded, then run only on simulation-owned data for the batch.
-		internal static void LatchInputs(SimChip rootSimChip, DevPinInstance[] inputPins)
+		internal static void LatchInputs(SimChip rootSimChip, DevPinInstance[] inputPins, InputChanges changes=null)
 		{
-			if (external != inputPins)
+			bool remap=external!=inputPins;
+			if (remap)
 			{
 				external = inputPins;
 				mapped = inputPins.Length == 0 ? Array.Empty<SimPin>() : new SimPin[inputPins.Length];
 				for (int i = 0; i < mapped.Length; i++)
 					mapped[i] = rootSimChip.GetSimPinFromAddress(inputPins[i].Pin.Address);
 			}
+			if(changes!=null && EventPlan.InputEvents && Plan?.CanFreezeInputs==true)
+			{
+				changes.Apply(inputPins,mapped,remap);
+#if SIM_TEST
+                FrameProbe.Latched(mapped,simulationFrame);
+#endif
+				return;
+			}
 			for (int i = 0; i < mapped.Length; i++)
 				mapped[i].State = inputPins[i].Pin.PlayerInputState;
+#if SIM_TEST
+            FrameProbe.Latched(mapped,simulationFrame);
+#endif
 		}
 
 		public static void RunSimulationStep(SimChip rootSimChip, DevPinInstance[] inputPins, SimAudio audioState)
+			=> Step(rootSimChip,inputPins,audioState,false);
+
+		static void Step(SimChip rootSimChip, DevPinInstance[] inputPins, SimAudio audioState,bool frozen)
 		{
 			if (simulationFrame==long.MaxValue) throw new InvalidOperationException("64-bit tick limit");
 			Simulator.audioState = audioState;
@@ -170,13 +185,13 @@ namespace DLS.Simulation
 
 			if (ForceFull) Plan?.Refresh();
 			if (reference != null) reference.Tick();
-			else if (Model == PropagationModel.Snapshot) Plan.Tick();
+			else if (Model == PropagationModel.Snapshot) Plan.Tick(frozen);
 			else if (DenseReference || needsOrderPass || canDynamicReorderThisFrame && Plan.OrderedExtension)
 			{
 				bool reordered = StepOrdered(rootSimChip,needsOrderPass);
 				Plan?.AfterOrderPass(reordered);
 			}
-			else Plan.Tick();
+			else Plan.Tick(frozen);
 			needsOrderPass=false;
 
 			UpdateAudioState();
@@ -733,6 +748,15 @@ namespace DLS.Simulation
 						continue;
 					}
 					needsOrderPass = true;
+					if(cmd.type is SimModifyCommand.ModificationType.AddPin or SimModifyCommand.ModificationType.RemovePin &&
+					   IsPrepared(cmd.modifyTarget) && Plan!=null &&
+					   Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID))
+					{
+						external=null;
+						cmd.modifyTarget.Template=null;
+						cmd.modifyTarget.Region=null;
+						continue;
+					}
 					if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
 					   IsPrepared(cmd.modifyTarget) && Plan!=null &&
 					   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,

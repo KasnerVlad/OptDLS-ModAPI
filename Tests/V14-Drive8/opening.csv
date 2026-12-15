@@ -1,0 +1,2 @@
+load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs
+308.316,344.187,1242.222,105,500.355,250.498,177.834,0,0,0

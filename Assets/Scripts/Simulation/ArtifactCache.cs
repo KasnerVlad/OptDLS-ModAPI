@@ -88,6 +88,9 @@ namespace DLS.Simulation
             writer.Write(LogicBlock.Fold);
             writer.Write(LogicBlock.Simplify);
             writer.Write(LogicBlock.Cse);
+            writer.Write(LogicSchedule.Reorder);
+            writer.Write(LogicSchedule.PackWidth);
+            writer.Write(DLS.Kernel.NativeLogic.DenseWidth);
             foreach(var child in children) writer.Write(child.Hash);
             return Digest();
         }
@@ -212,7 +215,7 @@ namespace DLS.Simulation
 
         static JObject ProfileKey(int slots) => JObject.FromObject(new
         {
-            platform=Platform, slots, Simulator.Burst, LogicBlock.Simplify, LogicBlock.Fold, LogicBlock.Cse,
+            platform=Platform, slots, LogicSchedule.Reorder, LogicSchedule.PackWidth, DLS.Kernel.NativeLogic.DenseWidth, Simulator.Burst, LogicBlock.Simplify, LogicBlock.Fold, LogicBlock.Cse,
             rates=new[]{1,10,50,100}, frequency=System.Diagnostics.Stopwatch.Frequency
         });
 

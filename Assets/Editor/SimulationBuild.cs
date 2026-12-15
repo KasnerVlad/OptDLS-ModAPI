@@ -16,7 +16,7 @@ public static class SimulationBuild
         {
             scenes = new[] { "Assets/Build/DLS.unity" },
             options = profile ? BuildOptions.Development : BuildOptions.None,
-            locationPathName = candidate ?? (profile ? "Builds/Profiler/Sim.exe" : tests ? "Builds/Simulation/Sim.exe" : "Builds/v1.3.1/OptDLS.exe"),
+            locationPathName = candidate ?? (profile ? "Builds/Profiler/Sim.exe" : tests ? "Builds/Simulation/Sim.exe" : "Builds/v1.4/OptDLS.exe"),
             target = BuildTarget.StandaloneWindows64,
             extraScriptingDefines = tests ? new[] { "SIM_TEST" } : Array.Empty<string>()
         });
