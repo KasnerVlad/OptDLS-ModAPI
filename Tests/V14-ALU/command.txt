@@ -1,0 +1,1 @@
+﻿D:\Unity\Versions\6000.3.22f1\Editor\Unity.exe -batchmode -quit -projectPath "D:\OptDLS-ModAPI\Tests\V14-ALU\scratch\project" -executeMethod SimulationBuild.Release -logFile "D:\OptDLS-ModAPI\Tests\V14-ALU\build.log"

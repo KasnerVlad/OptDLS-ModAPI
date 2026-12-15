@@ -1,0 +1,3 @@
+owner_id,owner,kind,definition,calls,delivery_only,changed_outputs,links,immediate_marks,deferred_marks,evaluate,forward,native_inputs,native_kernel,native_ranks
+1355630632,32-bit ALU 2,builtin,BUS-1,3136000,0,0,0,0,0,827306,895501,0,0,0
+1355630632,32-bit ALU 2,builtin,3-STATE BUFFER,3136000,3136000,0,0,3136000,0,0,2258860,0,0,0
