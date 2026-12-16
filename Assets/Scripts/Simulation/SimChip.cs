@@ -15,6 +15,24 @@ namespace DLS.Simulation
 		internal Definition Template;
 		internal Region Region;
 		internal bool Closed;
+        // A precompiled pure root and its editor projections have no live wires.
+        // Materialize them only when crossing into the editable representation.
+        internal bool ImageView;
+
+        internal void EnsureViewChildren()
+        {
+            if(!ImageView || SubChips.Length!=0) return;
+            var children=new SimChip[Template.Children.Length];
+            for(int i=0;i<children.Length;i++)
+            {
+                var sub=Template.Source.SubChips[i];
+                var d=Template.Children[i];
+                children[i]=new SimChip(d.Source,sub.ID,sub.InternalData,Array.Empty<SimChip>())
+                    { Template=d, CreationIndex=i, ImageView=d.Source.ChipType==ChipType.Custom };
+            }
+            SubChips=children;
+            nextIndex=children.Length;
+        }
 		internal uint[] ClosedInputs;
 
 		internal void EvaluateClosed()
@@ -179,6 +197,7 @@ namespace DLS.Simulation
 		internal void IndexView()
 		{
 			if (Closed) DefinitionCompiler.Expand(this);
+            EnsureViewChildren();
 			if (pinMap != null) return;
 			childMap = new Dictionary<int,SimChip>();
 			pinMap = new Dictionary<(int,int),SimPin>();

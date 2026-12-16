@@ -14,7 +14,19 @@ namespace DLS.Simulation
         readonly string path;
         readonly Definition def;
         internal string LayoutPath => Path.ChangeExtension(path,"layout");
-        internal static int Hits;
+        internal static int Hits, RejectedRecipes;
+        // The compiler records a separate receipt when it emits native code.
+        // A valid opcode substitution can pass all bounds checks and even an
+        // updated in-file checksum. This detects an independently altered file,
+        // not a trusted signature against replacement of the whole directory.
+        string Receipt => Path.ChangeExtension(path,"recipe.sha256");
+        bool MatchesReceipt(byte[] hash)
+        {
+            using var stream=File.OpenRead(Receipt);
+            if(stream.Length!=hash.Length) return false;
+            using var reader=new BinaryReader(stream);
+            return reader.ReadBytes(hash.Length).SequenceEqual(hash);
+        }
         internal ProgramImage(string directory,Definition def)
         {
             this.def=def;
@@ -101,7 +113,14 @@ namespace DLS.Simulation
                         }
                     }
                 }
-                var recipe=data.ReadBoolean()?ReadRecipe(data,checkpoint):null;
+                bool executable=data.ReadBoolean();
+                if(executable && (!File.Exists(Receipt) || !MatchesReceipt(hash)))
+                {
+                    RejectedRecipes++;
+                    Simulator.CacheWarning="Missing or mismatched executable cache receipt: "+def.Hash;
+                    return false;
+                }
+                var recipe=executable?ReadRecipe(data,checkpoint):null;
                 if(data.BaseStream.Position!=data.BaseStream.Length) return false;
                 def.Recipe=recipe;
                 def.Table=t;
@@ -243,6 +262,14 @@ namespace DLS.Simulation
                 }
                 if(File.Exists(path)) File.Replace(tmp,path,null);
                 else File.Move(tmp,path);
+                // A reader racing either rename sees the old or new pair,
+                // or a mismatch and safely recompiles from source.
+                if(recipe!=null)
+                {
+                    File.WriteAllBytes(tmp,hash);
+                    if(File.Exists(Receipt)) File.Replace(tmp,Receipt,null);
+                    else File.Move(tmp,Receipt);
+                }
             }
             catch(Exception e) when(Recoverable(e)) { Simulator.CacheWarning=e.Message; }
             finally { try { File.Delete(tmp); } catch(Exception e) when(Recoverable(e)) {} }

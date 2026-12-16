@@ -39,9 +39,20 @@ namespace DLS.Simulation
             internal readonly List<(SimPin source,int choice)> Drivers=new();
             internal Op Last;
             internal bool Dirty=true, Random, Transient, CanSkipReplay;
+            internal int Active=-1;
             internal Bus(SimPin target) => Target=target;
         }
         Bus[] buses=Array.Empty<Bus>();
+        // Only the flat stamp array is mandatory on a stable tick (public SimPin ABI).
+        internal static bool SparseBuses=Array.IndexOf(Environment.GetCommandLineArgs(),"-scanBuses")<0;
+        internal long BusVisits;
+        Bus[] activeBuses;
+        SimPin[] stamps;
+        int activeCount, activeLinks, driverCount;
+        bool indexed;
+        Op[] activeResolvers;
+        int resolverCount;
+        PcgAdvance snapshotAdvance;
         bool[] decisions;
         PcgAdvance[] prefix;
         bool compiledBuses;
@@ -60,11 +71,29 @@ namespace DLS.Simulation
             // former last driver into an ordinary gate absent from recurrent.
             // Its old decision offsets are invalid in the new bus table.
             foreach(var previous in buses) previous.Last.Closing=null;
+            indexed=false;
+            activeCount=activeLinks=driverCount=resolverCount=0;
             compiledBuses=false;
             randomBuses=0;
             buses=Array.Empty<Bus>();
             required=recurrent;
             noCallbacks=!code.Any(o=>o.Chip?.Template?.Extension!=null);
+            if(snapshot && SparseBuses && EventBuses && Simulator.FastConflicts &&
+                noCallbacks && Advance && conflicts.Count!=0)
+            {
+                activeResolvers=conflicts.ToArray();
+                resolverCount=activeResolvers.Length;
+                int total=0;
+                for(int i=0;i<resolverCount;i++)
+                {
+                    var op=activeResolvers[i];
+                    op.ActiveResolver=i;
+                    op.ChoicePrefix=new PcgAdvance(total);
+                    total+=op.Choices.Length;
+                }
+                snapshotAdvance=new PcgAdvance(total);
+                indexed=true;
+            }
             if(snapshot || !EventBuses || !Simulator.FastConflicts || !noCallbacks ||
                order!=null || recurrent.Length==0) return;
             var targets=new Dictionary<SimPin,Bus>();
@@ -99,8 +128,58 @@ namespace DLS.Simulation
                     reader.Read.Length==1 && reader.Read[0]==b.Target;
                 (b.Last.Closing??=new List<Bus>()).Add(b);
             }
+            indexed=SparseBuses;
+            if(indexed)
+            {
+                activeBuses=(Bus[])buses.Clone();
+                stamps=new SimPin[buses.Length];
+                activeCount=buses.Length;
+                for(int i=0;i<activeCount;i++)
+                {
+                    var b=buses[i];
+                    stamps[i]=b.Target;
+                    b.Active=i;
+                    driverCount+=b.Drivers.Count;
+                }
+                activeLinks=driverCount;
+            }
             required=recurrent.Where(o=>o.RequiresTick).ToArray();
             compiledBuses=true;
+        }
+
+        // Membership changes only during Drain, never while enumerating the
+        // dense active prefix. A dirty wake already schedules the last writer.
+        void TrackBus(Bus b)
+        {
+            if(b.Random || b.Dirty || (b.Transient && !b.CanSkipReplay))
+            {
+                if(b.Active>=0) return;
+                activeBuses[b.Active=activeCount++]=b;
+                activeLinks+=b.Drivers.Count;
+            }
+            else if(b.Active>=0)
+            {
+                var moved=activeBuses[--activeCount];
+                activeBuses[b.Active]=moved;
+                moved.Active=b.Active;
+                b.Active=-1;
+                activeLinks-=b.Drivers.Count;
+            }
+        }
+
+        void TrackResolver(Op op)
+        {
+            if(!op.Reusable)
+            {
+                if(op.ActiveResolver<0) activeResolvers[op.ActiveResolver=resolverCount++]=op;
+            }
+            else if(op.ActiveResolver>=0)
+            {
+                var moved=activeResolvers[--resolverCount];
+                activeResolvers[op.ActiveResolver]=moved;
+                moved.ActiveResolver=op.ActiveResolver;
+                op.ActiveResolver=-1;
+            }
         }
 
         void QueueBus(Bus b,int producer)
@@ -119,6 +198,22 @@ namespace DLS.Simulation
                 Simulator.Pcg=prefix[decisions.Length].Apply(decisionSeed);
             else
                 for(int i=0;i<decisions.Length;i++) decisions[i]=Simulator.RandomBool();
+            if(indexed)
+            {
+                long frame=Simulator.simulationFrame;
+                foreach(var p in stamps) p.lastUpdatedFrameIndex=frame;
+                BusVisits+=activeCount;
+                SkippedLinks+=driverCount-activeLinks;
+                ReusedResolutions+=buses.Length-activeCount;
+                for(int i=0;i<activeCount;i++)
+                {
+                    var bus=activeBuses[i];
+                    if(bus.Random) bus.Dirty=true;
+                    QueueBus(bus,-1);
+                }
+                return;
+            }
+            BusVisits+=buses.Length;
             foreach(var b in buses)
             {
                 if(b.Random) b.Dirty=true;
@@ -180,6 +275,7 @@ namespace DLS.Simulation
                 b.Dirty=initial!=dest.State;
                 if(b.Random!=conflict) randomBuses+=conflict ? 1 : -1;
                 b.Random=conflict;
+                if(indexed) TrackBus(b);
                 dest.lastUpdatedFrameIndex=Simulator.simulationFrame;
                 dest.numInputsReceivedThisFrame=b.Drivers.Count;
                 Deliveries+=b.Drivers.Count;

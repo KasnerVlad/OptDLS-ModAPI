@@ -1,5 +1,7 @@
 # Проверка симуляции OptDLS
 
+**v1.4.5 RC5** — [контрольные трассы, замеры и границы приёмки](V145-Acceptance/report.ru.md). Сценарии [run.ps1](V145-Acceptance/run.ps1) и [series.ps1](V145-Acceptance/series.ps1) используют изолированный проект. Поставка находится в отдельной папке `Builds/v1.4.5-RC5`. Предыдущий RC3 сохранён.
+
 **v1.5, предварительные эксперименты** — [запись масок Tree64 и распределение пробуждений ALU&Reg](V15-Tree64/report.ru.md), [парные замеры](V15-Tree64/comparisons.csv) и [ТЗ 1.5](../docs/Simulation-Technical-Spec-v1.5.ru.md). Эксперименты проводились в отдельной копии RC3.
 
 **v1.4.5 RC3** — [состав Windows-сборки, проверки и ограничения](V145-Release/report.ru.md), [парные измерения ALU&Reg](V145-Release/Retest/summary.csv), [кадры и TPS](V145-Release/windows.csv), [переключение источника шины](V145-Release/VerifyRC3/bus-edit145.csv). Метод `SimulationBuild.Release145` создаёт Player в `Builds/v1.4.5`.

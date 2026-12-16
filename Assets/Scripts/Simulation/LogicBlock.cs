@@ -309,6 +309,7 @@ namespace DLS.Simulation
             readonly int start;
             long published=-1;
             PureProgram folded;
+            bool origins;
             internal VisibleLevel(LogicBlock block,int start=0)
             {
                 this.block=block;
@@ -318,12 +319,22 @@ namespace DLS.Simulation
             internal void Publish(SimChip parent,Dictionary<SimChip,VisibleLevel> levels)
             {
                 if(parent.Template==null || published==block.version) return;
+                parent.EnsureViewChildren();
+                if(parent.ImageView && block.pending && !origins)
+                {
+                    DefinitionCompiler.PublishOrigins(parent);
+                    origins=true;
+                }
                 bool bind=published<0;
                 published=block.version;
                 if(start<0)
                 {
                     // A folded primitive has no separate internal native slots.
-                    if(block.pending) (folded ??= new PureProgram(parent)).Run();
+                    if(block.pending)
+                    {
+                        DefinitionCompiler.Materialize(parent);
+                        (folded ??= new PureProgram(parent)).Run();
+                    }
                     return;
                 }
                 foreach(var child in parent.SubChips)
@@ -424,6 +435,7 @@ namespace DLS.Simulation
 
         public void Restore()
         {
+            DefinitionCompiler.Materialize(chip);
             if(!pending) return;
 #if SIM_TEST
             long start=Stopwatch.GetTimestamp();

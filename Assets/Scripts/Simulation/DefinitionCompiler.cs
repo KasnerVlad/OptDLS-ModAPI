@@ -18,7 +18,7 @@ namespace DLS.Simulation
         internal int[] ViewOffsets;
         internal ProgramImage Image;
         internal LogicExtension Extension;
-        internal bool Pure, Route, BinarySafe, Cyclic, Interactive;
+        internal bool Pure, Route, BinarySafe, Cyclic, Interactive, ViewSafe;
         internal int[] Order, Levels, Components;
         internal Dictionary<(bool,bool,bool,bool),bool> Profiles;
         internal int[][] Ports, Routes;
@@ -290,6 +290,8 @@ namespace DLS.Simulation
                         if((uint)index<def.OutputDrivers.Length) def.OutputDrivers[index]=edge[0];
                     }
                 }
+                def.ViewSafe=def.Pure && def.Extension==null && !d.HasDisplay() &&
+                    def.Children.All(c=>c.ViewSafe);
                 if (persist) known[d]=def;
                 return def;
             }
@@ -550,8 +552,59 @@ namespace DLS.Simulation
             return offset<0 ? node.OutputPins[~offset] : node.InputPins[offset];
         }
 
+        internal static bool DirectImages=Array.IndexOf(Environment.GetCommandLineArgs(),"-bindImages")<0;
+#if SIM_TEST || UNITY_EDITOR
+        internal static long InstanceBindings, RouteBindings;
+#endif
+        internal static bool CanExecuteImage(Definition d) =>
+            DirectImages && d?.Interactive==true && d.ViewSafe && !d.Route &&
+            d.Source.InputPins.Length>0 && (d.Table==null || !Simulator.UseTables) &&
+            Simulator.Native && !Simulator.DenseReference && Simulator.Model==PropagationModel.SimpleDLS &&
+            d.Recipe is { } recipe && recipe.Options==
+                (Simulator.Pack,Simulator.Burst,LogicBlock.Simplify,LogicBlock.Fold,LogicBlock.Cse);
+
+        internal static SimChip OpenRoot(Definition d,SimulationRandom random,Action checkpoint)
+        {
+            if(CanExecuteImage(d))
+                return new SimChip(d.Source,-1,null,Array.Empty<SimChip>(),random) { Template=d,ImageView=true };
+            return Instantiate(d,-1,null,null,random,
+                Simulator.Model==PropagationModel.SimpleDLS && Simulator.UseTables,checkpoint);
+        }
+
+        // UI source colours use the immediate wire owner. Read it from the
+        // definition for this level only, without constructing fanout arrays.
+        internal static void PublishOrigins(SimChip node)
+        {
+            var links=node.Template.Bindings;
+            for(int pos=0;pos<links.Length;)
+            {
+                var source=ResolvePin(node,node.SubChips,links[pos],links[pos+1]);
+                int count=links[pos+2];
+                pos+=3;
+                for(int i=0;i<count;i++,pos+=2)
+                {
+                    var target=ResolvePin(node,node.SubChips,links[pos],links[pos+1]);
+                    target.latestSourceID=source.ID;
+                    target.latestSourceParentChipID=source.parentChip.ID;
+                }
+            }
+        }
+
+        internal static void Materialize(SimChip node)
+        {
+            if(!node.ImageView) return;
+            node.EnsureViewChildren();
+            foreach(var child in node.SubChips) Materialize(child);
+            Connect(node.Template,node,node.SubChips);
+            node.ImageView=false;
+        }
+
         static void Connect(Definition def,SimChip c,SimChip[] children)
         {
+#if SIM_TEST || UNITY_EDITOR
+            InstanceBindings++;
+            RouteBindings+=def.Routes?.Length??0;
+#endif
             var links=def.Bindings;
             if(links==null) return;
             for(int pos=0;pos<links.Length;)

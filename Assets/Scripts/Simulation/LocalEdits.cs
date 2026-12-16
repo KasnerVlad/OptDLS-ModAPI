@@ -63,17 +63,28 @@ namespace DLS.Simulation
                 for(int n=0;n<Math.Abs(pair.Value);n++) Edit(source,pair.Key,pair.Value>0);
         }
 
+        internal int ComponentOf(int id) => component[id];
+
+        internal void Reserve(int count)
+        {
+            int extra=count-vacant.Count;
+            if(extra<=0) return;
+            int first=forward.Length;
+            Array.Resize(ref forward,first+extra);
+            Array.Resize(ref component,first+extra);
+            if(reverse!=null) Array.Resize(ref reverse,first+extra);
+            for(int i=first+extra-1;i>=first;i--)
+            {
+                forward[i]=new List<int>();
+                component[i]=i;
+                vacant.Push(i);
+            }
+        }
+
         internal int AddVertex()
         {
             Count++;
-            if(vacant.Count!=0) return vacant.Pop();
-            int id=forward.Length;
-            Array.Resize(ref forward,id+1);
-            Array.Resize(ref component,id+1);
-            if(reverse!=null) Array.Resize(ref reverse,id+1);
-            forward[id]=new List<int>();
-            component[id]=id;
-            return id;
+            return vacant.Pop();
         }
 
         internal bool RemoveVertex(int id)
@@ -153,48 +164,90 @@ namespace DLS.Simulation
         internal static bool LocalEnabled=true;
         bool reindexChildren;
 
-        // A disconnected primitive has no outstanding deliveries after the
-        // ordered edit pass. Keep every other operation, region and native
-        // allocation alive. Only the rank-indexed queues change capacity.
-        internal bool TryPrimitive(SimChip owner,SimChip added,int removed)
+        // Edits arrive at the simulation boundary. A child is attached before
+        // its wires, and detached after them. Compile only its own operations.
+        // The mandatory ordered tick reconstructs the two rank queues and
+        // reschedules timers from retained chip state, just as for a fresh plan.
+        internal int SectionsAdded, SectionsRemoved, LastReused;
+        internal bool TrySection(SimChip owner,SimChip added,int removed)
         {
-            if(!LocalEnabled || owner!=root || snapshot || Graph==null || order!=null ||
+            if(snapshot) return TrySnapshotSection(owner,added,removed);
+            if(!LocalEnabled || owner!=root || Graph==null || order!=null ||
                !noCallbacks || single!=null || !code[0].Boundary || root.Exit!=code.Length-1) return false;
             var child=added ?? root.TryGetSubChipFromID(removed).chip;
-            if(child==null || !child.IsBuiltin || child.Template?.Extension!=null ||
-               !(child.ChipType is ChipType.Nand or ChipType.TriStateBuffer ||
-                 DefinitionCompiler.IsRoute(child.ChipType))) return false;
-            if(child.InputPins.Any(p=>p.numInputConnections!=0) ||
+            if(child==null || child.InputPins.Any(p=>p.numInputConnections!=0) ||
                child.OutputPins.Any(p=>p.ConnectedTargetPins.Length!=0)) return false;
+
+            using var section=added==null ? null : new EventPlan(child,false,section:true);
+            if(section!=null && (section.order!=null ||
+               section.code.Any(o=>o.Chip.Template?.Extension!=null))) return false;
             int at=added==null ? child.Entry : root.Exit;
-            if(added==null && (code[at].Chip!=child || !Graph.RemoveVertex(code[at].GraphId))) return false;
-            int count=code.Length+(added==null?-1:1);
+            if(added==null && ((uint)at>=code.Length || code[at].Chip!=child)) return false;
+            int drop=added!=null ? 0 : code[at].Boundary ? child.Exit-at+1 : 1;
+            int insert=section?.code.Length??0;
+            int count=code.Length-drop+insert;
             var revised=new Op[count];
             Array.Copy(code,revised,at);
+            Array.Copy(code,at+drop,revised,at+insert,code.Length-at-drop);
+            LastReused=code.Length-drop;
             if(added!=null)
             {
+                Graph.Reserve(insert);
+                foreach(var op in section.code) op.GraphId=Graph.AddVertex();
+                section.code.CopyTo(revised,at);
+                native.AddRange(section.native);
+                section.native.Clear();
                 root.AddSubChip(added);
-                added.Entry=at;
-                revised[at]=new Op {Chip=added,Read=added.InputPins,Write=added.OutputPins,
-                    GraphId=Graph.AddVertex(),Rank=-1};
-                revised[^1]=code[^1];
+                SectionsAdded++;
             }
             else
             {
+                // Clear the internal edges before releasing IDs, including
+                // both directions of feedback and duplicate connections.
+                var empty=new List<int>();
+                for(int i=at;i<at+drop;i++)
+                    if(!code[i].Boundary) Graph.Replace(code[i].GraphId,empty);
+                for(int i=at;i<at+drop;i++)
+                {
+                    if(Graph.RemoveVertex(code[i].GraphId)) continue;
+                    // Invalid reverse index. The owner still has the original
+                    // hierarchy and resources and can safely rebuild the plan.
+                    EditFallback="detached section has residual edges";
+                    return false;
+                }
+                for(int i=at;i<at+drop;i++)
+                {
+                    var op=code[i];
+                    if(op.Native!=null)
+                    {
+                        native.Remove(op.Native);
+                        op.Native.Dispose();
+                    }
+                }
+                visible.Clear();
+                aliases.RemoveAll(x=>x.source.parentChip.Entry>=at && x.source.parentChip.Entry<at+drop ||
+                    x.input.parentChip.Entry>=at && x.input.parentChip.Entry<at+drop);
                 root.RemoveSubChip(removed);
-                Array.Copy(code,at+1,revised,at,count-at);
-                aliases.RemoveAll(x=>x.source.parentChip==child || x.input.parentChip==child);
+                SectionsRemoved++;
             }
             code=revised;
             spare=new Op[count];
             for(int i=at;i<count;i++)
             {
                 var op=code[i];
+                bool exit=op.Boundary && op.Rank==op.Chip.Exit;
                 SetRank(op,i);
-                if(op.Boundary && op.Chip.Exit==i+(added==null?1:-1)) op.Chip.Exit=i;
+                if(exit) op.Chip.Exit=i;
                 else op.Chip.Entry=i;
             }
-            root.Exit=count-1;
+            if(added!=null)
+                for(int i=at;i<at+insert;i++)
+                    if(!code[i].Boundary) Graph.Replace(code[i].GraphId,Destinations(code[i]));
+            regions=code.Where(o=>o.Region!=null).Select(o=>o.Region).ToArray();
+            keys=code.Where(o=>o.Chip.ChipType==ChipType.Key).ToArray();
+            pulses=code.Where(o=>o.Chip.ChipType==ChipType.Pulse).ToArray();
+            clocks=code.Where(o=>o.Chip.ChipType==ChipType.Clock).ToArray();
+            recurrent=code.Where(o=>o.RequiresTick || o.Write.Any(p=>p.DrivesConflict)).ToArray();
             current.Dispose();
             next.Dispose();
             calendar.Dispose();
@@ -210,6 +263,78 @@ namespace DLS.Simulation
             EditFallback=null;
             return true;
         }
+        // A disconnected subtree can be compiled independently in Snapshot.
+        // Keep the route and stage partitions distinct and carry outstanding
+        // work by operation identity, even when the same editor ID is reused.
+        bool TrySnapshotSection(SimChip owner,SimChip added,int removed)
+        {
+            if(!LocalEnabled || owner!=root || single!=null || !noCallbacks || conflicts.Count!=0 ||
+               commitCount!=0 || !code.Any(op=>op.Chip==root && op.Boundary)) return false;
+            var child=added ?? root.TryGetSubChipFromID(removed).chip;
+            if(child==null || child.InputPins.Any(p=>p.numInputConnections!=0) ||
+               child.OutputPins.Any(p=>p.ConnectedTargetPins.Length!=0)) return false;
+            using var section=added==null ? null : new EventPlan(child,true,section:true);
+            if(section!=null && (section.conflicts.Count!=0 ||
+                section.code.Any(o=>o.Chip.Template?.Extension!=null))) return false;
+            var removedNodes=new HashSet<SimChip>();
+            void Collect(SimChip node)
+            {
+                removedNodes.Add(node);
+                foreach(var sub in node.SubChips) Collect(sub);
+            }
+            if(added==null) Collect(child);
+            var retained=code.Where(o=>!removedNodes.Contains(o.Chip)).ToArray();
+            var extra=section?.code ?? Array.Empty<Op>();
+            var replacement=retained.Where(o=>!o.Stage).Concat(extra.Where(o=>!o.Stage))
+                .Concat(retained.Where(o=>o.Stage)).Concat(extra.Where(o=>o.Stage)).ToArray();
+            var layout=new DLS.Kernel.Tree64Layout(replacement.Length);
+            var live=new DLS.Kernel.Tree64(layout);
+            DLS.Kernel.Tree64 later=null;
+            DLS.Kernel.Calendar timers=null;
+            try
+            {
+                later=new DLS.Kernel.Tree64(layout);
+                timers=new DLS.Kernel.Calendar(replacement.Length);
+                for(int i=0;i<replacement.Length;i++)
+                {
+                    var op=replacement[i];
+                    if((uint)op.Rank>=code.Length || code[op.Rank]!=op) { live.Mark(i); continue; }
+                    if(current.Contains(op.Rank)) live.Mark(i);
+                    if(next.Contains(op.Rank)) later.Mark(i);
+                    long due=calendar.Deadline(op.TimerId);
+                    if(due>=0) timers.Schedule(i,due);
+                }
+            }
+            catch { live.Dispose(); later?.Dispose(); timers?.Dispose(); throw; }
+            if(added!=null) { root.AddSubChip(child); SectionsAdded++; }
+            else { root.RemoveSubChip(removed); SectionsRemoved++; }
+            LastReused=retained.Length;
+            current.Dispose();
+            next.Dispose();
+            calendar.Dispose();
+            current=live;
+            next=later;
+            calendar=timers;
+            code=replacement;
+            buffer=new Op[code.Length];
+            for(int i=0;i<code.Length;i++)
+            {
+                var op=code[i];
+                SetRank(op,i);
+                if(!op.Boundary || op.Write==op.Chip.InputPins) op.Chip.Entry=i;
+                else op.Chip.Exit=i;
+            }
+            regions=code.Where(o=>o.Region!=null).Select(o=>o.Region).ToArray();
+            keys=code.Where(o=>o.Chip.ChipType==ChipType.Key).ToArray();
+            pulses=code.Where(o=>o.Chip.ChipType==ChipType.Pulse).ToArray();
+            clocks=code.Where(o=>o.Chip.ChipType==ChipType.Clock).ToArray();
+            required=recurrent=code.Where(o=>o.RequiresTick).ToArray();
+            Mixed=null;
+            LocalChanges++;
+            EditFallback=null;
+            return true;
+        }
+
         // Ports on an expanded root retain their two existing boundary ranks.
         // Connected pins must first go through the ordinary wire deletion path.
         internal bool TryPort(SimChip chip,SimPin added,int removed)
@@ -298,19 +423,24 @@ namespace DLS.Simulation
             {
                 var input=chip.GetSimPinFromAddressWithChip(to).pin;
                 var output=chip.GetSimPinFromAddressWithChip(from).pin;
-                // A stage-to-stage wire cannot change the zero-delay route
-                // ordering. Do not move a stage write into the read phase.
-                if(output.parentChip!=root && input.parentChip!=root &&
-                    input.isInput && !output.isInput && input.numInputConnections==(adding?0:1) &&
-                    code[input.Consumer].Stage && code[output.parentChip.Entry].Stage &&
-                    code[input.Consumer].Chip==input.parentChip && code[output.parentChip.Entry].Chip==output.parentChip &&
+                // Stages cut the zero-delay path. A route-to-route edge is
+                // local only if the current order is still topological.
+                int writer=output.parentChip==root ? output.Consumer : output.parentChip.Entry;
+                if((uint)writer>=code.Length || code[writer].Chip!=output.parentChip ||
+                    Array.IndexOf(code[writer].Write,output)<0)
+                    writer=Array.FindIndex(code,o=>o.Chip==output.parentChip && Array.IndexOf(o.Write,output)>=0);
+                if(output.isInput==(output.parentChip==root) && input.isInput==(input.parentChip!=root) &&
+                    input.numInputConnections==(adding?0:1) && (uint)writer<code.Length &&
+                    (code[input.Consumer].Stage || code[writer].Stage || writer<input.Consumer) &&
+                    code[input.Consumer].Chip==input.parentChip && code[writer].Chip==output.parentChip &&
+                    Array.IndexOf(code[writer].Write,output)>=0 &&
                     (adding || output.ConnectedTargetPins.Contains(input)))
                 {
                     if(adding) chip.AddConnection(from,to);
                     else chip.RemoveConnection(from,to);
                     output.Sent=false;
                     current.Mark(input.Consumer);
-                    current.Mark(output.parentChip.Entry);
+                    current.Mark(writer);
                     Mixed=null;
                     LocalChanges++;
                     EditFallback=null;

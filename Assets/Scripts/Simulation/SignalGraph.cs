@@ -168,6 +168,7 @@ namespace DLS.Simulation
                 if(same) { ReusedResolutions++; return; }
             }
             uint old=target.State;
+            uint state=indexed ? op.ChoicePrefix.Apply(decisionSeed) : 0;
             op.Reusable=true;
             target.Copy(op.Read[0]);
             op.Previous[0]=target.State;
@@ -175,8 +176,9 @@ namespace DLS.Simulation
             {
                 uint a=target.State,b=op.Previous[i]=op.Read[i].State;
                 if(((a^b) & ~((a|b)>>16) & 0xffffu)!=0) op.Reusable=false;
-                target.Resolve(op.Read[i],op.Choices[i-1]);
+                target.Resolve(op.Read[i],indexed ? Simulator.RandomBool(ref state) : op.Choices[i-1]);
             }
+            if(indexed) TrackResolver(op);
             if(target.State!=old) Mark(target.Consumer,op.Rank,publishing);
         }
     }

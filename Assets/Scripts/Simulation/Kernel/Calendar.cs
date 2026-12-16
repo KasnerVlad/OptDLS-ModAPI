@@ -37,6 +37,12 @@ namespace DLS.Kernel
             position[entry.Rank]=i;
         }
 
+        public long Deadline(int rank)
+        {
+            int i=position[rank];
+            return i==0 ? -1 : heap[i].Tick;
+        }
+
         public void Schedule(int rank,long tick)
         {
             int i=position[rank];

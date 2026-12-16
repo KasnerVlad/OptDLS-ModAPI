@@ -22,6 +22,8 @@ namespace DLS.Simulation
             internal LogicBlock Native;
             internal SimPin Resolve;
             internal bool[] Choices;
+            internal int ActiveResolver;
+            internal PcgAdvance ChoicePrefix;
             internal bool DeliveryOnly,Reusable,RequiresTick;
             internal uint[] Previous;
             internal List<Bus> Closing;
@@ -32,10 +34,11 @@ namespace DLS.Simulation
         readonly bool snapshot;
         Op[] code, spare;
         Op[] recurrent;
-        readonly Op[] clocks, buffer, keys, pulses;
+        Op[] clocks, keys, pulses;
+        Op[] buffer;
         Calendar calendar;
         ulong lastKeys;
-        readonly Region[] regions;
+        Region[] regions;
         readonly List<LogicBlock> native=new();
         readonly Dictionary<SimChip,LogicBlock.VisibleLevel> visible=new();
         uint[] external;
@@ -52,7 +55,7 @@ namespace DLS.Simulation
         internal bool OrderedExtension { get; private set; }
         internal string LayoutStats => $"{native.Count},{native.Sum(b=>b.VectorLanes)},{native.Sum(b=>b.DirectReads)},{native.Sum(b=>b.SharedReads)}";
         public bool Packed => native.Any(block=>block.Packed);
-        public EventPlan(SimChip root, bool snapshot,Action checkpoint=null)
+        public EventPlan(SimChip root, bool snapshot,Action checkpoint=null,bool section=false)
         {
             this.root=root;
             this.snapshot=snapshot;
@@ -96,7 +99,7 @@ namespace DLS.Simulation
                     return;
                 }
                 if(!snapshot && Simulator.Native && !c.IsBuiltin && c.Template?.Pure==true && !c.Template.Route &&
-                    c.InputPins.Length>0 && (c==root || c.Template.Table==null && c.Template.Children.Length>=8))
+                    c.InputPins.Length>0 && ((c==root && !section) || c.Template.Table==null && c.Template.Children.Length>=8))
                 {
                     Add(c,c.InputPins,c.OutputPins,true);
                     var logic=new LogicBlock(c);
@@ -162,6 +165,9 @@ namespace DLS.Simulation
                 if(op.Resolve!=null) op.Resolve.Resolver=i;
                 else foreach(var p in op.Read) p.Consumer=i;
             }
+            // A detached child is compiled at its eventual depth. Its parent
+            // owns the execution queues and takes over its native resources.
+            if(section) return;
             try
             {
                 if(!snapshot && Simulator.ShareSignals) LinkSignals(checkpoint);
@@ -260,7 +266,7 @@ namespace DLS.Simulation
             calendar.Clear();
             BindSignals();
             BindBuses();
-            CompileTransfers();
+            CompileTransfers(true);
             BindMixed();
         }
 
@@ -281,6 +287,35 @@ namespace DLS.Simulation
 
         internal static bool InputEvents=true;
         internal bool CanFreezeInputs => noCallbacks;
+        internal static bool CoalesceInputs=Array.IndexOf(Environment.GetCommandLineArgs(),"-scanEachInput")<0;
+
+        // An expanded root has one input boundary. Latch all changes before
+        // dispatch, then enqueue that boundary once, even for a full bus.
+        bool ScanInputs(SimPin[] pins)
+        {
+            var saved=external;
+            bool changed=false;
+            int i=0;
+            for(;i<=saved.Length-4;i+=4)
+            {
+                uint a=pins[i].State,b=pins[i+1].State,c=pins[i+2].State,d=pins[i+3].State;
+                if(((a^saved[i])|(b^saved[i+1])|(c^saved[i+2])|(d^saved[i+3]))==0) continue;
+                saved[i]=a;
+                saved[i+1]=b;
+                saved[i+2]=c;
+                saved[i+3]=d;
+                changed=true;
+            }
+            for(;i<saved.Length;i++)
+            {
+                uint value=pins[i].State;
+                if(saved[i]==value) continue;
+                saved[i]=value;
+                changed=true;
+            }
+            return changed;
+        }
+
         public void Tick(bool frozen=false)
         {
             frozen &= noCallbacks;
@@ -305,12 +340,19 @@ namespace DLS.Simulation
             }
             if(Simulator.canDynamicReorderThisFrame) order?.Update();
             if(!frozen)
-            for(int i=0;i<external.Length;i++)
             {
-                var p=root.InputPins[i];
-                if(external[i]==p.State) continue;
-                external[i]=p.State;
-                current.Mark(p.Consumer);
+                var pins=root.InputPins;
+                if(CoalesceInputs && external.Length>=8)
+                {
+                    if(ScanInputs(pins)) current.Mark(pins[0].Consumer);
+                }
+                else for(int i=0;i<external.Length;i++)
+                {
+                    var p=pins[i];
+                    if(external[i]==p.State) continue;
+                    external[i]=p.State;
+                    current.Mark(p.Consumer);
+                }
             }
             if(lastKeys!=SimKeyboardHelper.Keys)
             {
@@ -329,13 +371,24 @@ namespace DLS.Simulation
                 current.Mark(op.Rank);
             }
             if(compiledBuses) PrepareBuses();
-            if(Quiet && current.Empty && conflicts.Count==0 && next.Empty)
+            if(indexed && snapshot)
+            {
+                // All choices belong to the same tick, including publication.
+                decisionSeed=Simulator.Pcg;
+                Simulator.Pcg=snapshotAdvance.Apply(decisionSeed);
+                ReusedResolutions+=conflicts.Count-resolverCount;
+                BusVisits+=resolverCount;
+                for(int i=0;i<resolverCount;i++) current.Mark(activeResolvers[i].Rank);
+            }
+            if(Quiet && current.Empty && (conflicts.Count==0 || indexed) && next.Empty)
             {
                 QuietTicks++;
                 return;
             }
+            if(!indexed && conflicts.Count!=0)
             foreach(var op in conflicts)
             {
+                BusVisits++;
                 for(int i=0;i<op.Choices.Length;i++) op.Choices[i]=Simulator.RandomBool();
                 if(!EventBuses || !Simulator.FastConflicts || !op.Reusable) current.Mark(op.Rank);
                 else ReusedResolutions++;
@@ -362,7 +415,7 @@ namespace DLS.Simulation
 
         void Drain(bool publishing)
         {
-            bool local=LocalLeaves && noCallbacks && !snapshot && code.Length>64;
+            bool local=LocalLeaves && noCallbacks && !snapshot && (code.Length>64 || transitions!=null);
             if(!local) { DrainCore(publishing,false); return; }
             try { DrainCore(publishing,true); }
             finally
@@ -421,6 +474,13 @@ namespace DLS.Simulation
                     }
                     if(op.BitTable>=0)
                     {
+                        if(local && transitions!=null && transitions[rank].End!=0)
+                        {
+                            int additional=RunFeedback(rank)-1;
+                            Executed+=additional;
+                            if(full) bit+=additional;
+                            continue;
+                        }
                         if(local && op.GroupEnd-rank>=8)
                         {
                             int n=op.GroupEnd-rank;

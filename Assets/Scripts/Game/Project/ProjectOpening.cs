@@ -94,8 +94,9 @@ namespace DLS.Game
                 CompileMs=watch.Elapsed.TotalMilliseconds;
                 watch.Restart();
 #endif
-                root=DefinitionCompiler.Instantiate(definition,-1,null,null,request.Random,
-                    request.Model==PropagationModel.SimpleDLS && Simulator.UseTables,CheckCurrent);
+                root=request.Edits==0 ? DefinitionCompiler.OpenRoot(definition,request.Random,CheckCurrent) :
+                    DefinitionCompiler.Instantiate(definition,-1,null,null,request.Random,
+                        request.Model==PropagationModel.SimpleDLS && Simulator.UseTables,CheckCurrent);
                 if(request.Edits!=0) root.Template=null;
                 root.IndexView();
                 if(request.Model==PropagationModel.SimpleDLS) depth=Simulator.Depth(root);

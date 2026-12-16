@@ -89,6 +89,9 @@ namespace DLS.Simulation
             writer.Write(LogicBlock.Simplify);
             writer.Write(LogicBlock.Cse);
             writer.Write(LogicSchedule.Reorder);
+            // A saved packed recipe includes a machine-specific cost decision.
+            // Re-evaluate it when the runtime profile changes.
+            if(Simulator.Pack) writer.Write(ExecutionProfile);
             writer.Write(LogicSchedule.PackWidth);
             writer.Write(DLS.Kernel.NativeLogic.DenseWidth);
             foreach(var child in children) writer.Write(child.Hash);
@@ -187,6 +190,12 @@ namespace DLS.Simulation
             Write(Header("LUT",def,source),def.Table);
         }
 
+#if SIM_TEST || UNITY_EDITOR
+        internal static string TestProfile;
+        internal static string ExecutionProfile => TestProfile ?? Platform;
+#else
+        internal static string ExecutionProfile => Platform;
+#endif
         static readonly string Platform=Hash(new
         {
             kernel=4, runtime=Environment.Version.ToString(), os=Environment.OSVersion.ToString(),
@@ -215,7 +224,7 @@ namespace DLS.Simulation
 
         static JObject ProfileKey(int slots) => JObject.FromObject(new
         {
-            platform=Platform, slots, LogicSchedule.Reorder, LogicSchedule.PackWidth, DLS.Kernel.NativeLogic.DenseWidth, Simulator.Burst, LogicBlock.Simplify, LogicBlock.Fold, LogicBlock.Cse,
+            platform=ExecutionProfile, slots, LogicSchedule.Reorder, LogicSchedule.PackWidth, DLS.Kernel.NativeLogic.DenseWidth, Simulator.Burst, LogicBlock.Simplify, LogicBlock.Fold, LogicBlock.Cse,
             rates=new[]{1,10,50,100}, frequency=System.Diagnostics.Stopwatch.Frequency
         });
 

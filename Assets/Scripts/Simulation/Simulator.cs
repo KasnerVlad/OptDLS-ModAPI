@@ -32,6 +32,8 @@ namespace DLS.Simulation
 		{
 			if (IsPrepared(root)) return false;
 			bool snapshot=Model==PropagationModel.Snapshot;
+            if(root.ImageView && !DefinitionCompiler.CanExecuteImage(root.Template))
+                DefinitionCompiler.Materialize(root);
 			bool order=dirty || prevRootSimChip!=root || activeModel!=Model;
 			Plan?.DetachSignals();
 			var newReference = snapshot && DenseReference ? new SnapshotReference(root) : null;
@@ -57,7 +59,7 @@ namespace DLS.Simulation
 
 		internal static int Depth(SimChip c)
 		{
-			if(c.Closed) return c.Template.Depth;
+			if(c.Closed || c.ImageView) return c.Template.Depth;
 			int max=0;
 			foreach(var child in c.SubChips) if (!child.IsBuiltin) max=Math.Max(max,Depth(child));
 			return max+1;
@@ -185,7 +187,7 @@ namespace DLS.Simulation
 
 			if (ForceFull) Plan?.Refresh();
 			if (reference != null) reference.Tick();
-			else if (Model == PropagationModel.Snapshot) Plan.Tick(frozen);
+			else if (Model == PropagationModel.Snapshot || rootSimChip.ImageView) Plan.Tick(frozen);
 			else if (DenseReference || needsOrderPass || canDynamicReorderThisFrame && Plan.OrderedExtension)
 			{
 				bool reordered = StepOrdered(rootSimChip,needsOrderPass);
@@ -741,6 +743,11 @@ namespace DLS.Simulation
 				if (modificationQueue.TryDequeue(out SimModifyCommand cmd))
 				{
 					Revision++;
+                    if(cmd.modifyTarget.ImageView)
+                    {
+                        if(prevRootSimChip==cmd.modifyTarget) Plan?.RestoreViews();
+                        DefinitionCompiler.Materialize(cmd.modifyTarget);
+                    }
 					if (cmd.type == SimModifyCommand.ModificationType.Configure)
 					{
 						cmd.modifyTarget.UpdateInternalState(cmd.subChipInternalData);
@@ -771,7 +778,16 @@ namespace DLS.Simulation
 						var added=cmd.type==SimModifyCommand.ModificationType.AddSubchip
 							? BuildSimChip(cmd.chipDesc,cmd.lib,cmd.subChipID,cmd.subChipInternalData) : null;
 						bool local=IsPrepared(cmd.modifyTarget) && Plan!=null &&
-							Plan.TryPrimitive(cmd.modifyTarget,added,cmd.removeSubChipID);
+							Plan.TrySection(cmd.modifyTarget,added,cmd.removeSubChipID);
+                        if(local && added!=null && Model==PropagationModel.SimpleDLS)
+                        {
+                            int depth=1+Depth(added);
+                            if(stack.Length<depth)
+                            {
+                                stack=new SimChip[depth];
+                                remaining=new int[depth];
+                            }
+                        }
 						cmd.modifyTarget.Template=null;
 						cmd.modifyTarget.Region=null;
 						if(!local)

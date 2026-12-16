@@ -10,16 +10,21 @@ namespace DLS.Simulation
         internal static bool BitPrograms=Array.IndexOf(Environment.GetCommandLineArgs(),"-noBitPrograms")<0;
         internal static bool LaneGroups=Array.IndexOf(Environment.GetCommandLineArgs(),"-noLaneGroups")<0;
         internal long Bypassed, BitSteps, GroupCalls, GroupLanes;
+        internal static bool ArrangeBits=Array.IndexOf(Environment.GetCommandLineArgs(),"-noArrangeBits")<0;
+        internal static bool FanoutRoutes=Array.IndexOf(Environment.GetCommandLineArgs(),"-noFanoutRoutes")<0;
+        internal int MovedBits;
+        internal long BranchCopies;
         bool shortcuts;
+        SimPin[] forkStack;
 
         // A transparent port owns exactly one write and exactly one read.
         // Preserve its ABI value and immediate source even when the scheduler
         // skips the corresponding boundary. Rank checks forbid crossing ticks.
-        void CompileTransfers()
+        void CompileTransfers(bool ordered=false)
         {
             bool safe=!snapshot && noCallbacks && order==null;
             shortcuts=safe && ShortRoutes;
-            int end=0;
+            int forks=0;
             for(int i=code.Length-1;i>=0;i--)
             {
                 var op=code[i];
@@ -30,11 +35,14 @@ namespace DLS.Simulation
                     foreach(var port in op.Write)
                     {
                         port.Through=false;
+                        var targets=port.ConnectedTargetPins;
                         if(!shortcuts || op.Chip==root || port.numInputConnections!=1 ||
-                           port.ConnectedTargetPins.Length!=1) continue;
-                        var nextPin=port.ConnectedTargetPins[0];
-                        port.Through=nextPin.numInputConnections==1 && nextPin.Consumer>i &&
-                            nextPin.Width==port.Width && !port.DrivesConflict;
+                           targets.Length==0 || (!FanoutRoutes && targets.Length>1) || port.DrivesConflict) continue;
+                        port.Through=true;
+                        foreach(var target in targets)
+                            if(target.numInputConnections!=1 || target.Consumer<=i || target.Width!=port.Width)
+                            { port.Through=false; break; }
+                        if(port.Through && targets.Length>1) forks+=targets.Length;
                     }
                     continue;
                 }
@@ -50,40 +58,207 @@ namespace DLS.Simulation
                     op.BitTable=table.values[0] & (op.Read.Length==1?3:15);
                 else if(op.Region==null && op.Chip.ChipType==ChipType.Nand)
                     op.BitTable=7;
-                if(op.BitTable<0 || !LaneGroups || op.Write[0].DrivesConflict) continue;
-
-                // Group only consecutive, independent output producers. All
-                // writes leave the group, and cannot trigger a hidden route
-                // back into it. Keep the original rank for every delivery.
+            }
+            if(forks>0 && (forkStack==null || forkStack.Length<forks)) forkStack=new SimPin[forks];
+            transitions=null;
+            if(!safe || !BitPrograms || !LocalLeaves) return;
+            if(ordered && ArrangeBits && code.Length>64) ArrangeIndependentBits();
+            if(ordered && Graph!=null && FeedbackPrograms) CompileFeedback();
+            if(code.Length<=64) return;
+            if(!LaneGroups) return;
+            int end=0;
+            for(int i=code.Length-1;i>=0;i--)
+            {
+                var op=code[i];
+                if(op.BitTable<0 || op.Write[0].DrivesConflict) continue;
+                // Any intermediate consumer ends the run. Increasing transparent
+                // routes can only go farther, never back into these lanes.
                 if(i+1>=code.Length || code[i+1].GroupEnd==0 ||
                    code[i+1].BitTable!=op.BitTable || code[i+1].Read.Length!=op.Read.Length ||
                    (i>>6)!=((i+1)>>6)) end=i+1;
-                bool terminal=true;
                 foreach(var target in op.Write[0].ConnectedTargetPins)
-                    if(target.parentChip!=root || target.isInput || target.numInputConnections!=1)
-                    { terminal=false; break; }
-                if(terminal) op.GroupEnd=end;
+                    end=Math.Min(end,target.Consumer);
+                if(end>i) op.GroupEnd=end;
+            }
+        }
+
+        // A window ends before the first possible reader of any result.
+        // No callbacks, conflicts, clocks or boundary operations may move.
+        // Change only the compiled order, never the editor's child order.
+        void ArrangeIndependentBits()
+        {
+            Span<int> counts=stackalloc int[32];
+            int Key(Op op) => op.BitTable+16*(op.Read.Length-1);
+            for(int first=0;first<code.Length;)
+            {
+                int end=first, limit=Math.Min(code.Length,(first|63)+1);
+                while(end<limit)
+                {
+                    var op=code[end];
+                    if(op.BitTable<0 || op.Write[0].DrivesConflict) break;
+                    int stop=limit;
+                    foreach(var dest in op.Write[0].ConnectedTargetPins) stop=Math.Min(stop,dest.Consumer);
+                    if(stop<=end) break;
+                    limit=stop;
+                    end++;
+                }
+                if(end-first>=8)
+                {
+                    counts.Clear();
+                    int original=0;
+                    for(int i=first;i<end;)
+                    {
+                        int k=Key(code[i]), j=i+1;
+                        while(j<end && Key(code[j])==k) j++;
+                        if(j-i>=8) original+=j-i;
+                        counts[k]+=j-i;
+                        i=j;
+                    }
+                    int total=0, at=first;
+                    for(int k=0;k<counts.Length;k++)
+                    {
+                        int count=counts[k];
+                        if(count>=8) total+=count;
+                        counts[k]=at;
+                        at+=count;
+                    }
+                    if(total>original)
+                    {
+                        for(int i=first;i<end;i++) spare[counts[Key(code[i])]++]=code[i];
+                        for(int i=first;i<end;i++)
+                        {
+                            var op=code[i]=spare[i];
+                            if(op.Rank!=i) MovedBits++;
+                            op.Chip.Entry=i;
+                            SetRank(op,i);
+                        }
+                        reindexChildren=true;
+                    }
+                }
+                first=Math.Max(end,first+1);
             }
         }
 
         void ForwardThrough(SimPin port)
         {
+            int pending=0;
             while(true)
             {
                 port.SentValue=port.State;
-                var target=port.ConnectedTargetPins[0];
-                uint prior=target.State;
-                target.Copy(port);
-                Bypassed++;
-                Links++;
-                if(prior==target.State) return;
-                if(!target.Through || !target.Sent)
+                var targets=port.ConnectedTargetPins;
+                if(targets.Length==1)
                 {
-                    Mark(target.Consumer,port.Consumer,false);
-                    return;
+                    var target=targets[0];
+                    uint prior=target.State;
+                    target.Copy(port);
+                    Bypassed++;
+                    Links++;
+                    if(prior!=target.State)
+                    {
+                        if(target.Through && target.Sent) { port=target; continue; }
+                        Mark(target.Consumer,port.Consumer,false);
+                    }
                 }
-                port=target;
+                else
+                {
+                    foreach(var target in targets)
+                    {
+                        uint prior=target.State;
+                        target.Copy(port);
+                        Bypassed++;
+                        BranchCopies++;
+                        Links++;
+                        if(prior==target.State) continue;
+                        if(target.Through && target.Sent) forkStack[pending++]=target;
+                        else Mark(target.Consumer,port.Consumer,false);
+                    }
+                }
+                if(pending==0) return;
+                port=forkStack[--pending];
+                forkStack[pending]=null;
             }
+        }
+
+        internal static bool FeedbackPrograms=Array.IndexOf(Environment.GetCommandLineArgs(),"-noTransitions")<0;
+        internal long TransitionSteps, TransitionCalls;
+        struct Transition
+        {
+            internal SimPin A,B,Output;
+            internal int Table,End;
+        }
+        Transition[] transitions;
+
+        // Compile contiguous parts of a feedback component. The live pin slots
+        // are the memory of the circuit. No convergence pass or clock inference.
+        void CompileFeedback()
+        {
+            bool Eligible(Op op) => op.BitTable>=0 && op.Region==null &&
+                op.Read.Length==2 && !op.Write[0].DrivesConflict;
+            for(int first=0;first<code.Length;)
+            {
+                var head=code[first];
+                if(!Eligible(head)) { first++; continue; }
+                int component=Graph.ComponentOf(head.GraphId);
+                int end=first+1, limit=Math.Min(code.Length,(first|63)+1);
+                while(end<limit && Eligible(code[end]) && Graph.ComponentOf(code[end].GraphId)==component) end++;
+                if(end-first>1)
+                {
+                    transitions??=new Transition[code.Length];
+                    for(int rank=first;rank<end;rank++)
+                    {
+                        var op=code[rank];
+                        transitions[rank]=new Transition { A=op.Read[0],B=op.Read[1],
+                            Output=op.Write[0],Table=op.BitTable,End=end };
+                    }
+                }
+                first=end;
+            }
+        }
+
+        int RunFeedback(int rank)
+        {
+            int steps=0;
+            TransitionCalls++;
+            while(true)
+            {
+                ref var ins=ref transitions[rank];
+                steps++;
+                int index=(int)((ins.A.State&1) | ((ins.B.State&1)<<1));
+                var output=ins.Output;
+                output.State=(uint)(ins.Table>>index)&1;
+                if(!output.Sent || output.State!=output.SentValue)
+                {
+                    output.Sent=true;
+                    output.SentValue=output.State;
+                    foreach(var target in output.ConnectedTargetPins)
+                    {
+                        Links++;
+                        uint before=target.State;
+                        if(target.Driver!=null)
+                        {
+                            target.State=output.State;
+                            Mark(target.Consumer,rank,false);
+                        }
+                        else
+                        {
+                            target.Copy(output);
+                            if(before==target.State) continue;
+                            if(shortcuts && target.Through && rank<target.Consumer && target.Sent) ForwardThrough(target);
+                            else Mark(target.Consumer,rank,false);
+                        }
+                    }
+                }
+                // Re-read the ready mask after each publication. Earlier
+                // ranks were sent to next by Mark, later wakes join this run.
+                if(ready==0) break;
+                int following=(activeChunk<<6)+Tree64.FirstBit(ready);
+                if(following>=ins.End) break;
+                ready&=ready-1;
+                rank=following;
+            }
+            TransitionSteps+=steps;
+            BitSteps+=steps;
+            return steps;
         }
 
         static uint BitIndex(Op op) => (op.Read[0].State & 1u) |

@@ -327,6 +327,421 @@ namespace DLS.Simulation
             }
         }
 
+        static void VerifyFeedback145()
+        {
+            using var log=new StreamWriter(folder+"/feedback145.csv"){AutoFlush=true};
+            log.WriteLine("size,compiled,ticks,calls,steps,hash");
+            bool before=EventPlan.FeedbackPrograms;
+            var oldModel=Simulator.Model;
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                var audio=new SimAudio();
+                var nand=library.GetChipDescription("NAND");
+                foreach(int n in new[]{1,31,32,33,65})
+                {
+                    var c=new Circuit();
+                    for(int k=0;k<n;k++)
+                    {
+                        var a=c.Gate("NAND",c.Input());
+                        var b=c.Gate("NAND",c.Input(),a);
+                        c.Wire(b,new PinAddress(a.PinOwnerID,nand.InputPins[1].ID));
+                        c.Output(a);
+                        c.Output(b);
+                    }
+                    var desc=c.Description("feedback program "+n);
+                    var expected=new ulong[811];
+                    foreach(bool compile in new[]{false,true})
+                    {
+                        EventPlan.FeedbackPrograms=compile;
+                        Simulator.Reset(9);
+                        var root=Simulator.BuildSimChip(desc,library);
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            for(int i=0;i<root.InputPins.Length;i++)
+                                root.InputPins[i].State=(i+t)%17==0?0xffff0000u:(uint)((i^t^(t>>1))&1);
+                            if(t==101) Simulator.AddPin(root,996665,true,1);
+                            if(t==202) Simulator.RemovePin(root,996665);
+                            Simulator.ApplyModifications();
+                            Simulator.RunSimulationStep(root,null,audio);
+                            ulong digest=Digest(root,31)^Simulator.Pcg;
+                            if(!compile) expected[t]=digest;
+                            else Check(expected[t]==digest,$"feedback {n} tick {t}");
+                        }
+                        var p=Simulator.Plan;
+                        log.WriteLine($"{n},{compile},{expected.Length},{p.TransitionCalls},{p.TransitionSteps},{expected[^1]:x16}");
+                        Check((p.TransitionSteps>0)==compile,"feedback coverage "+n);
+                    }
+                }
+            }
+            finally
+            {
+                EventPlan.FeedbackPrograms=before;
+                Simulator.Model=oldModel;
+                Simulator.Reset();
+            }
+        }
+
+        static void VerifyLayout145()
+        {
+            using var log=new StreamWriter(folder+"/layout145.csv"){AutoFlush=true};
+            log.WriteLine("case,reorder,group,moved,calls,lanes,branch_copies,ticks,hash");
+            bool layout=EventPlan.ArrangeBits, lanes=EventPlan.LaneGroups, fork=EventPlan.FanoutRoutes;
+            bool native=Simulator.Native,tables=Simulator.UseTables;
+            var saved=Simulator.Model;
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                Simulator.Native=false;
+                Simulator.UseTables=true;
+                void Record(string name,bool sort,bool group,int ticks,ulong hash)
+                {
+                    var p=Simulator.Plan;
+                    log.WriteLine($"{name},{sort},{group},{p.MovedBits},{p.GroupCalls},{p.GroupLanes},{p.BranchCopies},{ticks},{hash:x16}");
+                }
+                var c=new Circuit();
+                var shared=c.Input();
+                var sources=new PinAddress[129];
+                for(int i=0;i<sources.Length;i++) sources[i]=c.Gate(i%2==0?"NAND":"AND",shared,c.Input());
+                for(int i=0;i<sources.Length;i++) c.Output(c.Gate("NAND",sources[i],sources[(i+1)%sources.Length]));
+                var host=c.Description("staged lanes");
+                var audio=new SimAudio();
+                var expected=new ulong[403];
+                foreach(bool sort in new[]{false,true})
+                foreach(bool group in new[]{false,true})
+                {
+                    Simulator.Reset(853);
+                    EventPlan.ArrangeBits=sort;
+                    EventPlan.LaneGroups=group;
+                    var root=Simulator.BuildSimChip(host,library);
+                    for(int t=0;t<expected.Length;t++)
+                    {
+                        if(t==73) Simulator.AddPin(root,995551,true,1);
+                        if(t==96) Simulator.RemovePin(root,995551);
+                        Simulator.ApplyModifications();
+                        for(int k=0;k<root.InputPins.Length;k++)
+                            if(k==0 || t%5==0 || k%11==t%11) root.InputPins[k].State=(uint)((t+k)&1);
+                        Simulator.RunSimulationStep(root,null,audio);
+                        ulong hash=Digest(root,31)^Simulator.Pcg;
+                        if(!sort && !group) expected[t]=hash;
+                        else Check(hash==expected[t],"grouping mismatch "+t);
+                    }
+                    Record("staged",sort,group,expected.Length,expected[^1]);
+                    Check(!sort || Simulator.Plan.MovedBits>0,"no rearrangement");
+                    Check(!group || Simulator.Plan.GroupCalls>0,"no groups");
+                }
+                Simulator.UseTables=false;
+                var inner=new Circuit();
+                var source=inner.Input();
+                inner.Output(inner.Gate("NAND",source,source));
+                inner.Output(inner.Gate("NAND",source,source));
+                var sub=inner.Description("two branches");
+                var lib=library.Snapshot(sub);
+                var wrapper=new Circuit();
+                wrapper.Wire(wrapper.Input(),new PinAddress(990,sub.InputPins[0].ID));
+                foreach(var pin in sub.OutputPins) wrapper.Output(new PinAddress(990,pin.ID));
+                var desc=wrapper.Description("fork");
+                desc.SubChips=new[]{new SubChipDescription{ID=990,Name=sub.Name}};
+                foreach(bool fast in new[]{false,true})
+                {
+                    Simulator.Reset(174);
+                    EventPlan.FanoutRoutes=fast;
+                    var root=Simulator.BuildSimChip(desc,lib);
+                    for(int i=0;i<expected.Length;i++)
+                    {
+                        root.InputPins[0].State=i%3==2 ? 0xffff0000u : (uint)(i%3);
+                        Simulator.RunSimulationStep(root,null,audio);
+                        ulong hash=Digest(root,31)^Simulator.Pcg;
+                        if(!fast) expected[i]=hash;
+                        else Check(hash==expected[i],"fanout mismatch "+i);
+                    }
+                    Record("branch",false,false,expected.Length,expected[^1]);
+                    Check(fast==(Simulator.Plan.BranchCopies>0),"no compiled fork");
+                }
+            }
+            finally
+            {
+                Simulator.Reset();
+                EventPlan.ArrangeBits=layout;
+                EventPlan.LaneGroups=lanes;
+                EventPlan.FanoutRoutes=fork;
+                Simulator.Native=native;
+                Simulator.UseTables=tables;
+                Simulator.Model=saved;
+            }
+        }
+
+        static void VerifyImages145()
+        {
+            using var log=new StreamWriter(folder+"/direct145.csv"){AutoFlush=true};
+            log.WriteLine("round,hit,bindings,routes,instances,bind_us,first_us,view_us");
+            var saved=Simulator.Model;
+            bool pack=Simulator.Pack, native=Simulator.Native, tables=Simulator.UseTables;
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                Simulator.Pack=Simulator.Native=Simulator.UseTables=true;
+                var bank=new Circuit();
+                for(int i=0;i<129;i++) bank.Output(bank.Gate("NAND",bank.Input(),bank.Input()));
+                var desc=bank.Description("image bank");
+                var lib=library.Snapshot(desc);
+                lib.CacheDirectory=Path.Combine(folder,"scratch","direct");
+                for(int depth=0;depth<3;depth++)
+                {
+                    var c=new Circuit();
+                    foreach(var pin in desc.InputPins) c.Wire(c.Input(),new PinAddress(900,pin.ID));
+                    foreach(var pin in desc.OutputPins) c.Output(new PinAddress(900,pin.ID));
+                    var parent=c.Description("image parent "+depth);
+                    parent.SubChips=new[]{new SubChipDescription{ID=900,Name=desc.Name}};
+                    lib.NotifyChipSaved(parent);
+                    desc=parent;
+                }
+                var audio=new SimAudio();
+                Definition Load()
+                {
+                    lib.InvalidatePlans();
+                    lib.Compiler.UseImages=true;
+                    return lib.Compiler.Compile(lib.GetChipDescription(desc.Name));
+                }
+                string image=null;
+                var reference=new ulong[64];
+                for(int trial=0;trial<8;trial++)
+                {
+                    Simulator.Reset(74);
+                    var d=Load();
+                    image=Path.Combine(lib.CacheDirectory,"Compiled","Programs",d.Hash+".bin");
+                    var bound=DefinitionCompiler.InstanceBindings;
+                    var routes=DefinitionCompiler.RouteBindings;
+                    long instances=SimChip.Instances;
+                    long start=Stopwatch.GetTimestamp();
+                    var root=DefinitionCompiler.OpenRoot(d,Simulator.rng,null);
+                    bool direct=root.ImageView;
+                    Check(direct==(trial>0),"direct image selection "+trial);
+                    root.IndexView();
+                    Simulator.Prepare(root);
+                    long ready=Stopwatch.GetTimestamp();
+                    for(int t=0;t<reference.Length;t++)
+                    {
+                        if(t==48)
+                        {
+                            Simulator.AddPin(root,987655,true,1);
+                            Simulator.ApplyModifications();
+                            Check(!root.ImageView,"edit kept read-only view");
+                        }
+                        for(int i=0;i<root.InputPins.Length;i++)
+                            root.InputPins[i].State=(t+i)%7==0?0xffff0000u:(uint)((i+t/2)%2);
+                        Simulator.RunSimulationStep(root,null,audio);
+                        long first=Stopwatch.GetTimestamp();
+                        ulong hash=Simulator.Pcg;
+                        var level=root;
+                        for(int k=0;k<4;k++)
+                        {
+                            Simulator.Plan.RestoreVisible(level);
+                            foreach(var pin in level.OutputPins)
+                                hash=unchecked(hash*31+pin.State+(uint)pin.latestSourceID+(uint)pin.latestSourceParentChipID);
+                            if(k<3) level=level.GetSubChipFromID(900);
+                        }
+                        foreach(var pin in level.SubChips.OrderBy(x=>x.ID).SelectMany(x=>x.InputPins))
+                            hash=unchecked(hash*31+pin.State+(uint)pin.latestSourceID);
+                        if(t==0)
+                        {
+                            double scale=1e6/Stopwatch.Frequency;
+                            log.WriteLine($"{trial},{direct},{DefinitionCompiler.InstanceBindings-bound},{DefinitionCompiler.RouteBindings-routes},{SimChip.Instances-instances},{(ready-start)*scale:F2},{(first-ready)*scale:F2},{(Stopwatch.GetTimestamp()-first)*scale:F2}");
+                        }
+                        if(direct && t<48)
+                            Check(DefinitionCompiler.InstanceBindings==bound && DefinitionCompiler.RouteBindings==routes,"late binding");
+                        if(trial==0) reference[t]=hash;
+                        else Check(reference[t]==hash,"direct image mismatch "+t);
+                    }
+                }
+                Simulator.Reset();
+                ArtifactCache.TestProfile="other capability profile";
+                Check(Load().Recipe==null,"cross-profile recipe");
+                ArtifactCache.TestProfile=null;
+                var original=Load();
+                var bytes=File.ReadAllBytes(image);
+                int at=bytes.Length-original.Recipe.Outputs.Length*4-original.Recipe.Code.Length*21;
+                int index=Array.FindIndex(original.Recipe.Code,o=>o.Kind==Logic.Nand);
+                Check(index>=0,"missing NAND in cached fixture");
+                bytes[at+index*21]=(byte)Logic.And;
+                using(var sha=System.Security.Cryptography.SHA256.Create())
+                    sha.ComputeHash(bytes,32,bytes.Length-32).CopyTo(bytes,0);
+                int rejects=ProgramImage.RejectedRecipes;
+                File.WriteAllBytes(image,bytes);
+                Check(Load().Recipe==null && ProgramImage.RejectedRecipes==rejects+1,
+                    "accepted rehashed valid opcode substitution");
+                bytes[^1]^=1;
+                File.WriteAllBytes(image,bytes);
+                Check(Load().Recipe==null,"accepted corrupted recipe");
+            }
+            finally
+            {
+                ArtifactCache.TestProfile=null;
+                Simulator.Reset();
+                Simulator.Model=saved;
+                Simulator.Pack=pack;
+                Simulator.Native=native;
+                Simulator.UseTables=tables;
+            }
+        }
+
+        static void VerifySections145()
+        {
+            using var log=new StreamWriter(folder+"/sections145.csv"){AutoFlush=true};
+            log.WriteLine("model,size,local,tick,ops,reused,added,removed,edit_us,hash");
+            var oldModel=Simulator.Model;
+            bool local=EventPlan.LocalEnabled, native=Simulator.Native, tables=Simulator.UseTables;
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                Simulator.Native=Simulator.UseTables=false;
+                var inner=new Circuit();
+                var pin=inner.Input();
+                var clk=inner.Gate("CLOCK");
+                var a=inner.Gate("NAND",pin,clk);
+                var b=inner.Gate("NAND",a);
+                var tail=inner.Gate("NAND",b);
+                inner.Wire(tail,new PinAddress(b.PinOwnerID,library.GetChipDescription("NAND").InputPins[1].ID));
+                inner.Output(tail);
+                var sub=inner.Description("nested section");
+                var lib=library.Snapshot(sub);
+                var input=new PinAddress(987654,sub.InputPins[0].ID);
+                var output=new PinAddress(987654,sub.OutputPins[0].ID);
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                foreach(int n in new[]{1,65,513})
+                {
+                    var c=new Circuit();
+                    var x=c.Input();
+                    var gate=c.Gate("NAND",c.Gate("CLOCK"));
+                    c.Output(gate);
+                    for(int j=0;j<n;j++) c.Output(c.Gate("NAND",x,x));
+                    var target=new PinAddress(gate.PinOwnerID,library.GetChipDescription("NAND").InputPins[1].ID);
+                    var desc=c.Description("section host");
+                    var hashes=new ulong[221];
+                    foreach(bool enabled in new[]{false,true})
+                    {
+                        Simulator.Reset(501);
+                        Simulator.Model=model;
+                        EventPlan.LocalEnabled=enabled;
+                        var root=Simulator.BuildSimChip(desc,lib);
+                        var audio=new SimAudio();
+                        for(int i=0;i<hashes.Length;i++)
+                        {
+                            var prior=Simulator.Plan;
+                            int phase=i%20;
+                            if(phase==3)
+                            {
+                                Simulator.AddSubChip(root,sub,lib,987654,null);
+                                Simulator.AddConnection(root,x,input);
+                                Simulator.AddConnection(root,output,target);
+                            }
+                            if(phase==13)
+                            {
+                                Simulator.RemoveConnection(root,output,target);
+                                Simulator.RemoveConnection(root,x,input);
+                                Simulator.RemoveSubChip(root,987654);
+                            }
+                            long start=Stopwatch.GetTimestamp();
+                            Simulator.ApplyModifications();
+                            root.InputPins[0].State=(uint)(i/3&1);
+                            Simulator.RunSimulationStep(root,null,audio);
+                            double us=(Stopwatch.GetTimestamp()-start)*1e6/Stopwatch.Frequency;
+                            var plan=Simulator.Plan;
+                            ulong hash=Digest(root,31)^Simulator.Pcg;
+                            if(!enabled) hashes[i]=hash;
+                            else Check(hashes[i]==hash && (i==0 || plan==prior),$"section mismatch {model} n={n} tick={i} local={plan==prior}");
+                            if(phase is 3 or 13)
+                                log.WriteLine($"{model},{n},{enabled},{i},{plan.Count},{plan.LastReused},{plan.SectionsAdded},{plan.SectionsRemoved},{us:F2},{hash:x16}");
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Simulator.Reset();
+                Simulator.Model=oldModel;
+                Simulator.Native=native;
+                Simulator.UseTables=tables;
+                EventPlan.LocalEnabled=local;
+            }
+        }
+
+        static void VerifySparse145()
+        {
+            using var log=new StreamWriter(folder+"/sparse145.csv"){AutoFlush=true};
+            log.WriteLine("model,size,indexed,round,ticks,visits,ns_per_tick,pcg");
+            var modelBefore=Simulator.Model;
+            bool enabled=EventPlan.SparseBuses,advance=EventPlan.Advance;
+            try
+            {
+                EventPlan.Advance=true;
+                foreach(int size in new[]{1,64,1024})
+                {
+                    var c=new Circuit();
+                    int port=library.GetChipDescription("BUS-1").InputPins[0].ID;
+                    for(int i=0;i<size;i++)
+                    {
+                        var a=c.Input();
+                        var b=c.Input();
+                        var output=c.Gate("BUS-1",a);
+                        c.Wire(b,new PinAddress(output.PinOwnerID,port));
+                        if(i%5==2) c.Wire(c.Input(),new PinAddress(output.PinOwnerID,port));
+                        c.Output(output);
+                    }
+                    var desc=c.Description("sparse bus bank "+size);
+                    foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                    {
+                        var expected=new ulong[256];
+                        var audio=new SimAudio();
+                        for(int round=0;round<4;round++)
+                        {
+                            bool indexed=round is 1 or 2;
+                            Simulator.Reset(428);
+                            Simulator.Model=model;
+                            EventPlan.SparseBuses=indexed;
+                            var root=Simulator.BuildSimChip(desc,library);
+                            var pins=root.InputPins;
+                            var random=new Random(123);
+                            for(int t=0;t<expected.Length;t++)
+                            {
+                                if(t%32==0) foreach(var p in pins) p.State=0;
+                                else for(int k=0;k<1+(t%9);k++)
+                                    pins[random.Next(pins.Length)].State=(uint)random.Next(3) switch
+                                    {2=>0xffff0000u,1=>1u,_=>0u};
+                                Simulator.RunSimulationStep(root,null,audio);
+                                ulong digest=Digest(root,31)^Simulator.Pcg;
+                                foreach(var chip in root.SubChips)
+                                {
+                                    var p=chip.InputPins[0];
+                                    digest=unchecked(digest*31+(ulong)p.lastUpdatedFrameIndex+
+                                        (ulong)p.numInputsReceivedThisFrame*17+(uint)p.latestSourceID);
+                                }
+                                if(round==0) expected[t]=digest;
+                                else Check(expected[t]==digest,$"sparse bus {model} n={size} frame={t}");
+                            }
+                            foreach(var p in pins) p.State=0;
+                            for(int t=0;t<16;t++) Simulator.RunSimulationStep(root,null,audio);
+                            long start=Simulator.Plan.BusVisits;
+                            int ticks=32768/Math.Min(32,size);
+                            long before=Stopwatch.GetTimestamp();
+                            for(int t=0;t<ticks;t++) Simulator.RunSimulationStep(root,null,audio);
+                            double ns=(Stopwatch.GetTimestamp()-before)*1e9/Stopwatch.Frequency/ticks;
+                            long visits=Simulator.Plan.BusVisits-start;
+                            log.WriteLine($"{model},{size},{indexed},{round},{ticks},{visits},{ns:F2},{Simulator.Pcg}");
+                            Check(visits==(indexed ? 0L : (long)size*ticks),"bus index coverage "+model+" "+size);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                Simulator.Reset();
+                Simulator.Model=modelBefore;
+                EventPlan.SparseBuses=enabled;
+                EventPlan.Advance=advance;
+            }
+        }
+
         static void Verify145()
         {
             using var log=new StreamWriter(folder+"/bus145.csv"){AutoFlush=true};
@@ -335,6 +750,11 @@ namespace DLS.Simulation
             var oldModel=Simulator.Model;
             try
             {
+                VerifyFeedback145();
+                VerifyLayout145();
+                VerifyImages145();
+                VerifySections145();
+                VerifySparse145();
                 VerifyLeaves145();
                 VerifyQueue145();
                 VerifyTransfers145();
