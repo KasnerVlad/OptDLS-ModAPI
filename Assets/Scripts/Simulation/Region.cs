@@ -107,6 +107,31 @@ namespace DLS.Simulation
             return next;
         }
 
+        // EventPlan has proved a one-bit, zero-history SimpleDLS function.
+        // Save its actual operands for later inspection, even on a feedback
+        // path where the live pins may already contain next tick's values.
+        internal void CommitBit(uint result)
+        {
+            long now=Simulator.simulationFrame;
+            if(start<0) start=now;
+            cursor=0;
+            changes[0]=now;
+            var pins=chip.InputPins;
+            var row=history[0];
+            row[0]=pins[0].State;
+            if(pins.Length==2) row[1]=pins[1].State;
+            if(chip.Closed)
+            {
+                var saved=chip.ClosedInputs ??= new uint[pins.Length];
+                saved[0]=row[0];
+                if(pins.Length==2) saved[1]=row[1];
+                var source=chip.Template.Ports[chip.Template.OutputDrivers[0]];
+                chip.OutputPins[0].latestSourceParentChipID=source[0];
+                chip.OutputPins[0].latestSourceID=source[1];
+            }
+            chip.OutputPins[0].State=result;
+        }
+
         internal long Evaluate()
         {
             long now=Simulator.simulationFrame;

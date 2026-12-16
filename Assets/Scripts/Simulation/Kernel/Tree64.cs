@@ -116,6 +116,21 @@ namespace DLS.Kernel
 
         public bool Pending(int chunk) => single ? leafWord!=0 : words[chunk] != 0;
 
+        // Transfer a whole leaf to the consumer. The caller owns every bit
+        // returned, including bits it has not yet processed.
+        public ulong TakeChunk(int chunk)
+        {
+            if (Layout.Count==0 || (uint)chunk >= Layout.Lengths[0]) throw new ArgumentOutOfRangeException(nameof(chunk));
+            ulong mask=single ? leafWord : words[chunk];
+            if(single) leafWord=0;
+            else if(mask!=0)
+            {
+                words[chunk]=0;
+                ClearParents(chunk);
+            }
+            return mask;
+        }
+
         // When full, the caller advances sequentially. Changes to later bits are
         // idempotent and earlier ranks are directed to the next tree.
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -132,19 +147,20 @@ namespace DLS.Kernel
             ulong leaf = words[chunk];
             int bit = sequential >= 0 ? sequential : math.tzcnt(leaf);
             words[chunk] = leaf &= leaf-1;
-            if (leaf == 0)
-            {
-                int child = chunk;
-                for (int level=1;level<Layout.Offsets.Length;level++)
-                {
-                    int at = Layout.Offsets[level]+(child>>6);
-                    ulong parent = words[at] & ~(1UL << (child&63));
-                    words[at] = parent;
-                    if (parent != 0) break;
-                    child >>= 6;
-                }
-            }
+            if (leaf == 0) ClearParents(chunk);
             return (chunk<<6)+bit;
+        }
+
+        void ClearParents(int child)
+        {
+            for (int level=1;level<Layout.Offsets.Length;level++)
+            {
+                int at = Layout.Offsets[level]+(child>>6);
+                ulong parent = words[at] & ~(1UL << (child&63));
+                words[at] = parent;
+                if (parent != 0) break;
+                child >>= 6;
+            }
         }
     }
 }

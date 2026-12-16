@@ -1,6 +1,10 @@
 # Проверка симуляции OptDLS
 
-**v1.4.5, черновик** — [техническое задание](../docs/Simulation-Technical-Spec-v1.4.5.ru.md), [архитектура v1.4 на примере одного сложения](../docs/Simulation-Architecture-ALU-v1.4.ru.md) и [профилирование активной ALU&Reg](V145-ALU/report.ru.md). Исходная [микропрограмма и проверка вычислений](V14-ALU/report.ru.md).
+**v1.5, предварительные эксперименты** — [запись масок Tree64 и распределение пробуждений ALU&Reg](V15-Tree64/report.ru.md), [парные замеры](V15-Tree64/comparisons.csv) и [ТЗ 1.5](../docs/Simulation-Technical-Spec-v1.5.ru.md). Эксперименты проводились в отдельной копии RC3.
+
+**v1.4.5 RC3** — [состав Windows-сборки, проверки и ограничения](V145-Release/report.ru.md), [парные измерения ALU&Reg](V145-Release/Retest/summary.csv), [кадры и TPS](V145-Release/windows.csv), [переключение источника шины](V145-Release/VerifyRC3/bus-edit145.csv). Метод `SimulationBuild.Release145` создаёт Player в `Builds/v1.4.5`.
+
+**v1.4.5, этап 1** — [изменения Tri-State и Tree64, проверки и замеры](V145-Stage1/report.ru.md), [техническое задание](../docs/Simulation-Technical-Spec-v1.4.5.ru.md), [архитектура v1.4 на примере одного сложения](../docs/Simulation-Architecture-ALU-v1.4.ru.md) и [профилирование активной ALU&Reg](V145-ALU/report.ru.md). Исходная [микропрограмма и проверка вычислений](V14-ALU/report.ru.md).
 
 **v1.4** — [результаты и ограничения кандидата](v1.4-release.ru.md), [техническое задание](../docs/Simulation-Technical-Spec-v1.4.ru.md) и [стресс-тест DivF от оригинала до v1.3](V14-DivF/report.ru.md). Метод `SimulationBuild.Release` создаёт обычный Player в `Builds/v1.4`.
 

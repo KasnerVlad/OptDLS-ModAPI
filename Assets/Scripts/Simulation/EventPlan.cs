@@ -17,6 +17,7 @@ namespace DLS.Simulation
             internal SimPin[] Read, Write;
             internal bool Stage, Boundary, DrawBefore, Pending;
             internal int Rank, TimerId, Degree, Level, GraphId;
+            internal int BitTable=-1,GroupEnd;
             internal Region Region;
             internal LogicBlock Native;
             internal SimPin Resolve;
@@ -32,7 +33,7 @@ namespace DLS.Simulation
         Op[] code, spare;
         Op[] recurrent;
         readonly Op[] clocks, buffer, keys, pulses;
-        readonly Calendar calendar;
+        Calendar calendar;
         ulong lastKeys;
         readonly Region[] regions;
         readonly List<LogicBlock> native=new();
@@ -42,6 +43,9 @@ namespace DLS.Simulation
         readonly List<Op> conflicts = new();
         int commitCount, period = -1;
         Tree64 current,next;
+        internal static bool LocalLeaves=Array.IndexOf(Environment.GetCommandLineArgs(),"-treePerRank")<0;
+        int activeChunk=-1;
+        ulong ready;
 
         public long Executed, Partial, Full, Links;
         public int Count => code.Length;
@@ -174,6 +178,7 @@ namespace DLS.Simulation
                 (!snapshot || root.Template.Table.delayTicks==1 && root.Template.Table.outputDelays==null)))
                 single=code[0];
             BindBuses();
+            CompileTransfers();
             if(snapshot) BindMixed();
             var layout=new Tree64Layout(code.Length);
             try
@@ -236,8 +241,9 @@ namespace DLS.Simulation
 
         internal void AfterOrderPass(bool reordered)
         {
-            if(reordered)
+            if(reordered || reindexChildren)
             {
+                reindexChildren=false;
                 position=0;
                 Reindex(root);
                 (code,spare)=(spare,code);
@@ -254,6 +260,7 @@ namespace DLS.Simulation
             calendar.Clear();
             BindSignals();
             BindBuses();
+            CompileTransfers();
             BindMixed();
         }
 
@@ -344,17 +351,56 @@ namespace DLS.Simulation
             if(!bound && !snapshot) BindSignals();
         }
 
+        // SimpleDLS only adds later ranks to this tick. Keep the leaf in a
+        // local mask so a chain of same-leaf wakes never rebuilds its parents.
+        bool IsReady(int rank) => (rank>>6)==activeChunk ? (ready & (1UL<<rank))!=0 : current.Contains(rank);
+        void WakeCurrent(int rank)
+        {
+            if((rank>>6)==activeChunk) ready|=1UL<<rank;
+            else current.Mark(rank);
+        }
+
         void Drain(bool publishing)
+        {
+            bool local=LocalLeaves && noCallbacks && !snapshot && code.Length>64;
+            if(!local) { DrainCore(publishing,false); return; }
+            try { DrainCore(publishing,true); }
+            finally
+            {
+                // A failed operation has already been taken. Preserve any
+                // unvisited ranks just as the per-rank path does.
+                while(ready!=0)
+                {
+                    current.Mark((activeChunk<<6)+Tree64.FirstBit(ready));
+                    ready&=ready-1;
+                }
+                activeChunk=-1;
+            }
+        }
+
+        void DrainCore(bool publishing,bool local)
         {
             while(!current.Empty)
             {
                 int chunk=current.FirstChunk();
                 bool full=current.Full(chunk);
                 if(full) Full++; else Partial++;
+                if(local)
+                {
+                    activeChunk=chunk;
+                    ready=current.TakeChunk(chunk);
+                }
                 int bit=0;
                 do
                 {
-                    Op op=code[current.Take(chunk,full ? bit++ : -1)];
+                    int rank;
+                    if(local)
+                    {
+                        rank=(chunk<<6)+(full ? bit++ : Tree64.FirstBit(ready));
+                        ready&=ready-1;
+                    }
+                    else rank=current.Take(chunk,full ? bit++ : -1);
+                    Op op=code[rank];
                     if(op.DeliveryOnly)
                     {
                         op.DeliveryOnly=false;
@@ -371,6 +417,27 @@ namespace DLS.Simulation
                     {
                         if(!Simulator.FastConflicts) op.Reusable=false;
                         ResolveSnapshot(op,publishing);
+                        continue;
+                    }
+                    if(op.BitTable>=0)
+                    {
+                        if(local && op.GroupEnd-rank>=8)
+                        {
+                            int n=op.GroupEnd-rank;
+                            ulong mask=(ulong.MaxValue>>(64-n))<<rank;
+                            ulong missing=(~ready & mask) & ~(1UL<<rank);
+                            if(missing!=0) n=Tree64.FirstBit(missing)-(rank&63);
+                            if(n>=8)
+                            {
+                                ready &= ~((ulong.MaxValue>>(64-n))<<rank);
+                                if(full) bit+=n-1;
+                                Executed+=n-1;
+                                RunGroup(rank,n,op.BitTable);
+                                continue;
+                            }
+                        }
+                        StoreBit(op,(uint)(op.BitTable>>(int)BitIndex(op))&1u);
+                        Forward(op,false);
                         continue;
                     }
                     if(!op.Boundary)
@@ -393,7 +460,7 @@ namespace DLS.Simulation
                     }
                     if(snapshot && op.Stage) buffer[commitCount++]=op;
                     else Forward(op,publishing);
-                } while(current.Pending(chunk));
+                } while(local ? ready!=0 : current.Pending(chunk));
             }
         }
 
@@ -401,7 +468,8 @@ namespace DLS.Simulation
         {
             bool defer=snapshot ? publishing && code[target].Stage : target<=source;
             if(!snapshot && recurrent.Length!=0 && !defer) code[target].DeliveryOnly=false;
-            (defer ? next : current).Mark(target);
+            if(defer) next.Mark(target);
+            else WakeCurrent(target);
         }
 
         void Forward(Op op,bool publishing)
@@ -444,7 +512,11 @@ namespace DLS.Simulation
                     {
                         uint old=p.State;
                         p.Copy(pin);
-                        if(old!=p.State) Mark(p.Consumer,op.Rank,publishing);
+                        if(old!=p.State)
+                        {
+                            if(shortcuts && p.Through && op.Rank<p.Consumer && p.Sent) ForwardThrough(p);
+                            else Mark(p.Consumer,op.Rank,publishing);
+                        }
                     }
                 }
             }

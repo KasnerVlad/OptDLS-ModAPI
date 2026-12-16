@@ -1,0 +1,4 @@
+scratch/
+**/scratch/
+*.log
+__pycache__/

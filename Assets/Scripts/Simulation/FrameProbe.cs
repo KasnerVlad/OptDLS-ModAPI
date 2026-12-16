@@ -36,7 +36,8 @@ namespace DLS.Simulation
         internal static string DataPath => Path.Combine(Folder,"scratch");
         static readonly string[] Names={"Paused","RealTime1000","RealTime20000","Unlimited"};
         static StreamWriter csv;
-        static long waitStart,waiting,previous,phaseStart,stamp,tick;
+        static long waitStart,waiting,previous,phaseStart,stamp,tick,updateStart,previousEnd;
+        internal static void BeginUpdate() => updateStart=Stopwatch.GetTimestamp();
         static int phase,inputIndex;
         static long published;
         static uint firstPin;
@@ -63,8 +64,8 @@ namespace DLS.Simulation
             internal int Phase, Frame, Rendered, Input, Restores, Collections;
             internal long Tick, Published;
             internal uint Pin;
-            internal double Seconds, Interval, Wait, Restore, Fps;
-            internal void Write() => csv.WriteLine($"{Names[Phase]},{Seconds:F6},{Frame},{Rendered},{Tick},{Interval:F4},{Wait:F4},{Input},{Published},{Pin},{Restores},{Restore:F4},{Fps:F2},{Collections}");
+            internal double Seconds, Interval, Wait, Restore, Fps, Outside, Update, ToDrive;
+            internal void Write() => csv.WriteLine($"{Names[Phase]},{Seconds:F6},{Frame},{Rendered},{Tick},{Interval:F4},{Wait:F4},{Input},{Published},{Pin},{Restores},{Restore:F4},{Fps:F2},{Collections},{Outside:F4},{Update:F4},{ToDrive:F4}");
         }
         static Command[] commands;
         static Sample[] samples;
@@ -133,7 +134,7 @@ namespace DLS.Simulation
                 commands=new Command[(unlimitedSeconds+realTimeSeconds+30)*128];
                 samples=new Sample[commands.Length*2];
             }
-            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin,restore_calls,restore_ms,display_fps,gc_count");
+            csv.WriteLine("phase,elapsed_s,frame,rendered,tick,interval_ms,lock_wait_ms,input,published,first_pin,restore_calls,restore_ms,display_fps,gc_count,outside_update_ms,update_ms,before_drive_ms");
             phaseStart=previous=Stopwatch.GetTimestamp();
             Debug.Log("FRAME_TEST_READY");
         }
@@ -252,8 +253,11 @@ namespace DLS.Simulation
             if(finished) return;
             double elapsed=(stamp-phaseStart)/(double)Stopwatch.Frequency;
             double ms=1000d/Stopwatch.Frequency;
+            long end=Stopwatch.GetTimestamp();
             var sample=new Sample
             {
+                Outside=previousEnd==0?0:(updateStart-previousEnd)*ms,
+                Update=(end-updateStart)*ms, ToDrive=(stamp-updateStart)*ms,
                 Phase=phase, Seconds=elapsed, Frame=Time.frameCount, Rendered=Time.renderedFrameCount,
                 Tick=tick, Interval=(stamp-previous)*ms, Wait=waiting*ms, Input=inputIndex,
                 Published=published, Pin=firstPin, Restores=restores, Restore=restoreTime*ms,
@@ -262,6 +266,7 @@ namespace DLS.Simulation
             if(samples==null) sample.Write();
             else samples[recorded++]=sample;
             previous=stamp;
+            previousEnd=end;
             waiting=0;
             if(OpeningOnly && openingDone)
             {

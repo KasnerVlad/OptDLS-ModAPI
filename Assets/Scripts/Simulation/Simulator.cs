@@ -766,19 +766,26 @@ namespace DLS.Simulation
 						cmd.modifyTarget.Region=null;
 						continue;
 					}
+					if(cmd.type is SimModifyCommand.ModificationType.AddSubchip or SimModifyCommand.ModificationType.RemoveSubChip)
+					{
+						var added=cmd.type==SimModifyCommand.ModificationType.AddSubchip
+							? BuildSimChip(cmd.chipDesc,cmd.lib,cmd.subChipID,cmd.subChipInternalData) : null;
+						bool local=IsPrepared(cmd.modifyTarget) && Plan!=null &&
+							Plan.TryPrimitive(cmd.modifyTarget,added,cmd.removeSubChipID);
+						cmd.modifyTarget.Template=null;
+						cmd.modifyTarget.Region=null;
+						if(!local)
+						{
+							dirty=true;
+							if(added!=null) cmd.modifyTarget.AddSubChip(added);
+							else cmd.modifyTarget.RemoveSubChip(cmd.removeSubChipID);
+						}
+						continue;
+					}
 					dirty=true;
 					cmd.modifyTarget.Template = null;
 					cmd.modifyTarget.Region = null;
-					if (cmd.type == SimModifyCommand.ModificationType.AddSubchip)
-					{
-						SimChip newSubChip = BuildSimChip(cmd.chipDesc, cmd.lib, cmd.subChipID, cmd.subChipInternalData);
-						cmd.modifyTarget.AddSubChip(newSubChip);
-					}
-					else if (cmd.type == SimModifyCommand.ModificationType.RemoveSubChip)
-					{
-						cmd.modifyTarget.RemoveSubChip(cmd.removeSubChipID);
-					}
-					else if (cmd.type == SimModifyCommand.ModificationType.AddConnection)
+					if (cmd.type == SimModifyCommand.ModificationType.AddConnection)
 					{
 						cmd.modifyTarget.AddConnection(cmd.sourcePinAddress, cmd.targetPinAddress);
 					}

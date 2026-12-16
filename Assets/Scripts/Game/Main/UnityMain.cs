@@ -86,6 +86,9 @@ namespace DLS.Game
 
 		void Update()
 		{
+#if SIM_TEST
+			if (FrameProbe.Enabled) FrameProbe.BeginUpdate();
+#endif
 			noteFreq = SimAudio.CalculateFrequency(noteIndex / (double)numNoteDivisions);
 			refNoteFreq = SimAudio.CalculateFrequency(refIndex / (double)numNoteDivisions);
 			if (Application.isEditor) EditorDebugUpdate();

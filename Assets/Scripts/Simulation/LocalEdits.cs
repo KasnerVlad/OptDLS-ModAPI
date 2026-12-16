@@ -14,6 +14,7 @@ namespace DLS.Simulation
         List<int>[] reverse;
         int[] component;
         readonly Dictionary<int,HashSet<int>> members=new();
+        readonly Stack<int> vacant=new();
         internal int Visited, Changed, Count;
 
         internal EditableGraph(List<int>[] edges,int[] components,int count,bool shared=false)
@@ -60,6 +61,29 @@ namespace DLS.Simulation
             foreach(int i in targets) delta[i]=delta.GetValueOrDefault(i)+1;
             foreach(var pair in delta)
                 for(int n=0;n<Math.Abs(pair.Value);n++) Edit(source,pair.Key,pair.Value>0);
+        }
+
+        internal int AddVertex()
+        {
+            Count++;
+            if(vacant.Count!=0) return vacant.Pop();
+            int id=forward.Length;
+            Array.Resize(ref forward,id+1);
+            Array.Resize(ref component,id+1);
+            if(reverse!=null) Array.Resize(ref reverse,id+1);
+            forward[id]=new List<int>();
+            component[id]=id;
+            return id;
+        }
+
+        internal bool RemoveVertex(int id)
+        {
+            if(reverse==null) Index();
+            if(forward[id].Count!=0 || reverse[id]?.Count>0 || component[id]!=id || members.ContainsKey(id))
+                return false;
+            vacant.Push(id);
+            Count--;
+            return true;
         }
 
         internal void Edit(int a,int b,bool adding)
@@ -127,6 +151,65 @@ namespace DLS.Simulation
         internal int LocalChanges;
         internal string EditFallback;
         internal static bool LocalEnabled=true;
+        bool reindexChildren;
+
+        // A disconnected primitive has no outstanding deliveries after the
+        // ordered edit pass. Keep every other operation, region and native
+        // allocation alive. Only the rank-indexed queues change capacity.
+        internal bool TryPrimitive(SimChip owner,SimChip added,int removed)
+        {
+            if(!LocalEnabled || owner!=root || snapshot || Graph==null || order!=null ||
+               !noCallbacks || single!=null || !code[0].Boundary || root.Exit!=code.Length-1) return false;
+            var child=added ?? root.TryGetSubChipFromID(removed).chip;
+            if(child==null || !child.IsBuiltin || child.Template?.Extension!=null ||
+               !(child.ChipType is ChipType.Nand or ChipType.TriStateBuffer ||
+                 DefinitionCompiler.IsRoute(child.ChipType))) return false;
+            if(child.InputPins.Any(p=>p.numInputConnections!=0) ||
+               child.OutputPins.Any(p=>p.ConnectedTargetPins.Length!=0)) return false;
+            int at=added==null ? child.Entry : root.Exit;
+            if(added==null && (code[at].Chip!=child || !Graph.RemoveVertex(code[at].GraphId))) return false;
+            int count=code.Length+(added==null?-1:1);
+            var revised=new Op[count];
+            Array.Copy(code,revised,at);
+            if(added!=null)
+            {
+                root.AddSubChip(added);
+                added.Entry=at;
+                revised[at]=new Op {Chip=added,Read=added.InputPins,Write=added.OutputPins,
+                    GraphId=Graph.AddVertex(),Rank=-1};
+                revised[^1]=code[^1];
+            }
+            else
+            {
+                root.RemoveSubChip(removed);
+                Array.Copy(code,at+1,revised,at,count-at);
+                aliases.RemoveAll(x=>x.source.parentChip==child || x.input.parentChip==child);
+            }
+            code=revised;
+            spare=new Op[count];
+            for(int i=at;i<count;i++)
+            {
+                var op=code[i];
+                SetRank(op,i);
+                if(op.Boundary && op.Chip.Exit==i+(added==null?1:-1)) op.Chip.Exit=i;
+                else op.Chip.Entry=i;
+            }
+            root.Exit=count-1;
+            current.Dispose();
+            next.Dispose();
+            calendar.Dispose();
+            var layout=new DLS.Kernel.Tree64Layout(count);
+            current=new DLS.Kernel.Tree64(layout);
+            next=new DLS.Kernel.Tree64(layout);
+            calendar=new DLS.Kernel.Calendar(count);
+            Components=Graph.Count;
+            upstream=null;
+            Mixed=null;
+            reindexChildren=true;
+            LocalChanges++;
+            EditFallback=null;
+            return true;
+        }
         // Ports on an expanded root retain their two existing boundary ranks.
         // Connected pins must first go through the ordinary wire deletion path.
         internal bool TryPort(SimChip chip,SimPin added,int removed)
@@ -281,7 +364,8 @@ namespace DLS.Simulation
                 root.Template=null;
                 order=new LocalOrder(this);
             }
-            BindBuses();
+            // ApplyModifications forces an ordered tick before event dispatch.
+            // Its AfterOrderPass compiles the final bindings once per batch.
             Mixed=null;
             LocalChanges++;
             EditFallback=null;

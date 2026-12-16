@@ -34,12 +34,13 @@ namespace DLS.Simulation
 		public int numInputsReceivedThisFrame;
 
 		internal int Consumer, Resolver, Fanout, BusIndex;
-		internal bool Sent, DrivesConflict;
+		internal bool Sent, DrivesConflict, Through;
 		internal uint SentValue;
 		public readonly int Width;
 		internal void Reset(bool keep)
 		{
 			Detach();
+			Through=false;
 			if (!keep) PinState.SetAllDisconnected(ref State);
 			latestSourceID = latestSourceParentChipID = -1;
 			lastUpdatedFrameIndex = -1;

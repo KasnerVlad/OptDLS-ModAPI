@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using DLS.Description;
 
 namespace DLS.Simulation
 {
@@ -30,13 +31,14 @@ namespace DLS.Simulation
     internal sealed partial class EventPlan
     {
         internal static bool EventBuses=true, Advance=Array.IndexOf(Environment.GetCommandLineArgs(),"-serialPcg")<0, Quiet=true;
+        internal static bool ElideBusCopies=Array.IndexOf(Environment.GetCommandLineArgs(),"-retainBusCopies")<0;
         internal long SkippedLinks, QuietTicks, SkippedChoices;
         sealed class Bus
         {
             internal readonly SimPin Target;
             internal readonly List<(SimPin source,int choice)> Drivers=new();
             internal Op Last;
-            internal bool Dirty=true, Random, Transient;
+            internal bool Dirty=true, Random, Transient, CanSkipReplay;
             internal Bus(SimPin target) => Target=target;
         }
         Bus[] buses=Array.Empty<Bus>();
@@ -54,6 +56,10 @@ namespace DLS.Simulation
         // A read interleaved with writes needs the ordered delivery interpreter.
         void BindBuses()
         {
+            // Unlink the old owners before rebuilding. An edit can turn the
+            // former last driver into an ordinary gate absent from recurrent.
+            // Its old decision offsets are invalid in the new bus table.
+            foreach(var previous in buses) previous.Last.Closing=null;
             compiledBuses=false;
             randomBuses=0;
             buses=Array.Empty<Bus>();
@@ -74,7 +80,6 @@ namespace DLS.Simulation
                 bus.Last=op;
             }
             if(draws==0 || targets.Values.Any(b=>b.Drivers.Count!=b.Target.numInputConnections)) return;
-            foreach(var op in recurrent) op.Closing=null;
             buses=targets.Values.ToArray();
             decisions=new bool[draws];
             prefix=new PcgAdvance[draws+1];
@@ -83,6 +88,15 @@ namespace DLS.Simulation
             {
                 var b=buses[i];
                 b.Target.BusIndex=i;
+                // All writes precede (or all follow) the read, and this plan
+                // has neither callbacks nor dynamic ordering. The built-in
+                // bus origin only copies its one input. Replaying a stable
+                // prefix that returns to the same value cannot affect it.
+                // Do not remove the initial resolution or any dirty wake.
+                var reader=code[b.Target.Consumer];
+                b.CanSkipReplay=ElideBusCopies && !reader.Boundary && !reader.RequiresTick &&
+                    reader.Chip.IsBuiltin && ChipTypeHelper.IsBusOriginType(reader.Chip.ChipType) &&
+                    reader.Read.Length==1 && reader.Read[0]==b.Target;
                 (b.Last.Closing??=new List<Bus>()).Add(b);
             }
             required=recurrent.Where(o=>o.RequiresTick).ToArray();
@@ -93,9 +107,9 @@ namespace DLS.Simulation
         {
             if(producer>=0) b.Dirty=true;
             var last=b.Last;
-            if(producer==last.Rank || current.Contains(last.Rank)) return;
+            if(producer==last.Rank || IsReady(last.Rank)) return;
             last.DeliveryOnly=true;
-            current.Mark(last.Rank);
+            WakeCurrent(last.Rank);
         }
 
         void PrepareBuses()
@@ -108,7 +122,7 @@ namespace DLS.Simulation
             foreach(var b in buses)
             {
                 if(b.Random) b.Dirty=true;
-                if(b.Dirty || b.Transient) QueueBus(b,-1);
+                if(b.Dirty || (b.Transient && !b.CanSkipReplay)) QueueBus(b,-1);
                 else
                 {
                     b.Target.lastUpdatedFrameIndex=Simulator.simulationFrame;
@@ -126,7 +140,9 @@ namespace DLS.Simulation
                 var dest=b.Target;
                 if(!b.Dirty)
                 {
-                    if(b.Transient)
+                    // Last may also run for an unrelated output or another
+                    // bus. A stable copy was already accounted for in Prepare.
+                    if(b.Transient && !b.CanSkipReplay)
                     {
                         Mark(dest.Consumer,op.Rank,false);
                         dest.lastUpdatedFrameIndex=Simulator.simulationFrame;

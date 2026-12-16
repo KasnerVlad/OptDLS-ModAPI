@@ -68,6 +68,12 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-verify145"))
+            {
+                Verify145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-verify14"))
             {
                 Verify14();
