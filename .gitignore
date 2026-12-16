@@ -74,3 +74,17 @@ crashlytics-build.properties
 /TestData/Projects/*/Compiled/
 /TestData/Projects/*/LUT/
 /TestData/Projects/*/Replays/
+
+# Local simulation runs. Keep test code, reports and curated examples in Git.
+/Tests/**/*.csv
+/Tests/**/*.trace
+/Tests/**/*.sha256
+/Tests/**/*.txt
+/Tests/**/*.log
+/Tests/**/pairs.bin
+/Tests/**/scratch/
+/Tests/**/cache/
+/Tests/**/__pycache__/
+!/Tests/Examples/**/*
+/Benchmarks/**/*.csv
+/Benchmarks/**/*.log
