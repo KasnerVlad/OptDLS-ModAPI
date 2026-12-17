@@ -62,6 +62,10 @@ namespace DLS.Simulation
                 File.WriteAllLines(folder+"/inputs.sha256", paths.Select(p=>BitConverter.ToString(sha.ComputeHash(File.ReadAllBytes(p))).Replace("-","").ToLowerInvariant()+" "+Path.GetFileName(p)));
             library.CacheDirectory=folder+"/cache";
             library.InvalidatePlans();
+            long prior=GC.GetAllocatedBytesForCurrentThread();
+            var probe=new byte[16384];
+            allocationCounter=GC.GetAllocatedBytesForCurrentThread()-prior>=probe.Length;
+            GC.KeepAlive(probe);
             if(args.Contains("-quiet14"))
             {
                 CheckActivity14();
@@ -114,10 +118,6 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
-            long prior=GC.GetAllocatedBytesForCurrentThread();
-            var probe=new byte[16384];
-            allocationCounter=GC.GetAllocatedBytesForCurrentThread()-prior>=probe.Length;
-            GC.KeepAlive(probe);
             var granularity=new long[65536];
             for(int i=0;i<granularity.Length;i++)
             {

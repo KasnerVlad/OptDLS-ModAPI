@@ -78,22 +78,7 @@ namespace DLS.Simulation
             buses=Array.Empty<Bus>();
             required=recurrent;
             noCallbacks=!code.Any(o=>o.Chip?.Template?.Extension!=null);
-            if(snapshot && SparseBuses && EventBuses && Simulator.FastConflicts &&
-                noCallbacks && Advance && conflicts.Count!=0)
-            {
-                activeResolvers=conflicts.ToArray();
-                resolverCount=activeResolvers.Length;
-                int total=0;
-                for(int i=0;i<resolverCount;i++)
-                {
-                    var op=activeResolvers[i];
-                    op.ActiveResolver=i;
-                    op.ChoicePrefix=new PcgAdvance(total);
-                    total+=op.Choices.Length;
-                }
-                snapshotAdvance=new PcgAdvance(total);
-                indexed=true;
-            }
+            if(snapshot) BindSnapshotChoices();
             if(snapshot || !EventBuses || !Simulator.FastConflicts || !noCallbacks ||
                order!=null || recurrent.Length==0) return;
             var targets=new Dictionary<SimPin,Bus>();
@@ -164,6 +149,31 @@ namespace DLS.Simulation
                 moved.Active=b.Active;
                 b.Active=-1;
                 activeLinks-=b.Drivers.Count;
+            }
+        }
+
+        // Wire edits only invalidate decision offsets. Do not rescan the
+        // gate plan or change the order of the other random decisions.
+        void BindSnapshotChoices()
+        {
+            indexed=false;
+            resolverCount=0;
+            activeResolvers=null;
+            if(SparseBuses && EventBuses && Simulator.FastConflicts &&
+                noCallbacks && Advance && conflicts.Count!=0)
+            {
+                activeResolvers=conflicts.ToArray();
+                resolverCount=activeResolvers.Length;
+                int total=0;
+                for(int i=0;i<resolverCount;i++)
+                {
+                    var op=activeResolvers[i];
+                    op.ActiveResolver=i;
+                    op.ChoicePrefix=new PcgAdvance(total);
+                    total+=op.Choices.Length;
+                }
+                snapshotAdvance=new PcgAdvance(total);
+                indexed=true;
             }
         }
 

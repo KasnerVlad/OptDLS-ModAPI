@@ -29,7 +29,7 @@ namespace DLS.Simulation
             {
                 var op=code[i];
                 op.BitTable=-1;
-                op.GroupEnd=0;
+                op.GroupEnd=op.FeedbackEnd=0;
                 if(op.Boundary)
                 {
                     foreach(var port in op.Write)
@@ -60,7 +60,7 @@ namespace DLS.Simulation
                     op.BitTable=7;
             }
             if(forks>0 && (forkStack==null || forkStack.Length<forks)) forkStack=new SimPin[forks];
-            transitions=null;
+            hasFeedback=false;
             if(!safe || !BitPrograms || !LocalLeaves) return;
             if(ordered && ArrangeBits && code.Length>64) ArrangeIndependentBits();
             if(ordered && Graph!=null && FeedbackPrograms) CompileFeedback();
@@ -181,19 +181,16 @@ namespace DLS.Simulation
 
         internal static bool FeedbackPrograms=Array.IndexOf(Environment.GetCommandLineArgs(),"-noTransitions")<0;
         internal long TransitionSteps, TransitionCalls;
-        struct Transition
-        {
-            internal SimPin A,B,Output;
-            internal int Table,End;
-        }
-        Transition[] transitions;
+        bool hasFeedback;
+        internal static bool FeedbackTables=Array.IndexOf(Environment.GetCommandLineArgs(),"-primitiveTransitions")<0;
 
-        // Compile contiguous parts of a feedback component. The live pin slots
-        // are the memory of the circuit. No convergence pass or clock inference.
+        // Compile consecutive operations of one SCC, within one queue leaf.
+        // Keep the exclusive end on each participating op so a sparse wake can
+        // enter at any rank. Do not allocate a second operand table per rank.
         void CompileFeedback()
         {
-            bool Eligible(Op op) => op.BitTable>=0 && op.Region==null &&
-                op.Read.Length==2 && !op.Write[0].DrivesConflict;
+            bool Eligible(Op op) => op.BitTable>=0 && !op.Write[0].DrivesConflict &&
+                (FeedbackTables || op.Region==null && op.Read.Length==2);
             for(int first=0;first<code.Length;)
             {
                 var head=code[first];
@@ -203,29 +200,25 @@ namespace DLS.Simulation
                 while(end<limit && Eligible(code[end]) && Graph.ComponentOf(code[end].GraphId)==component) end++;
                 if(end-first>1)
                 {
-                    transitions??=new Transition[code.Length];
-                    for(int rank=first;rank<end;rank++)
-                    {
-                        var op=code[rank];
-                        transitions[rank]=new Transition { A=op.Read[0],B=op.Read[1],
-                            Output=op.Write[0],Table=op.BitTable,End=end };
-                    }
+                    hasFeedback=true;
+                    for(int rank=first;rank<end;rank++) code[rank].FeedbackEnd=end;
                 }
                 first=end;
             }
         }
 
-        int RunFeedback(int rank)
+        int RunFeedback(Op op)
         {
-            int steps=0;
+            int end=op.FeedbackEnd,steps=0;
             TransitionCalls++;
             while(true)
             {
-                ref var ins=ref transitions[rank];
+                int rank=op.Rank;
                 steps++;
-                int index=(int)((ins.A.State&1) | ((ins.B.State&1)<<1));
-                var output=ins.Output;
-                output.State=(uint)(ins.Table>>index)&1;
+                // The same single-bit evaluator as the ordinary path records
+                // the actual sampled inputs for later LUT inspection/replay.
+                StoreBit(op,(uint)(op.BitTable>>(int)BitIndex(op))&1u);
+                var output=op.Write[0];
                 if(!output.Sent || output.State!=output.SentValue)
                 {
                     output.Sent=true;
@@ -252,12 +245,11 @@ namespace DLS.Simulation
                 // ranks were sent to next by Mark, later wakes join this run.
                 if(ready==0) break;
                 int following=(activeChunk<<6)+Tree64.FirstBit(ready);
-                if(following>=ins.End) break;
+                if(following>=end) break;
                 ready&=ready-1;
-                rank=following;
+                op=code[following];
             }
             TransitionSteps+=steps;
-            BitSteps+=steps;
             return steps;
         }
 

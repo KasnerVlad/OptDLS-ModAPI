@@ -49,7 +49,7 @@ namespace DLS.Simulation
         static long accepted, echoed, prepared, stepTick;
         static uint requested;
         static bool openingDone;
-        static long chips,pinCount;
+        static long chips,pinCount,bindings,routes,readBytes;
 
         // Optional measurement without per-frame string formatting or file I/O.
         // Drive and Latched run under Project.Boundary. A superseded level that
@@ -139,6 +139,27 @@ namespace DLS.Simulation
             Debug.Log("FRAME_TEST_READY");
         }
 
+#if UNITY_STANDALONE_WIN
+        [System.Runtime.InteropServices.StructLayout(System.Runtime.InteropServices.LayoutKind.Sequential)]
+        struct MemoryInfo
+        {
+            internal uint Size,Faults;
+            internal UIntPtr Peak,Working,PagedPeak,Paged,UnpagedPeak,Unpaged,Swap,PeakSwap;
+        }
+        [System.Runtime.InteropServices.DllImport("kernel32.dll")] static extern IntPtr GetCurrentProcess();
+        [System.Runtime.InteropServices.DllImport("psapi.dll")] static extern bool GetProcessMemoryInfo(IntPtr process,ref MemoryInfo info,uint size);
+#endif
+        static long WorkingSet()
+        {
+#if UNITY_STANDALONE_WIN
+            var info=new MemoryInfo { Size=(uint)System.Runtime.InteropServices.Marshal.SizeOf<MemoryInfo>() };
+            return GetProcessMemoryInfo(GetCurrentProcess(),ref info,info.Size) ? (long)info.Working.ToUInt64() : -1;
+#else
+            using var process=Process.GetCurrentProcess();
+            return process.WorkingSet64>0 ? process.WorkingSet64 : -1;
+#endif
+        }
+
         public static void StartWait() => waitStart=Stopwatch.GetTimestamp();
         public static void EndWait() => waiting+=Stopwatch.GetTimestamp()-waitStart;
 
@@ -173,8 +194,12 @@ namespace DLS.Simulation
                 throw new InvalidOperationException("First step lost input or ran twice");
             double ms=1000d/Stopwatch.Frequency;
             File.WriteAllText(Path.Combine(Folder,reopen==0?"opening.csv":"reopen.csv"),
-                "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick,sim_chips,sim_pins,graph_hits,graph_builds,generated_ops,restored_blocks\n"+
-                $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(prepared-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs},{(accepted-openStart)*ms:F3},{(echoed-accepted)*ms:F3},{(stamp-prepared)*ms:F3},{stepTick},{SimChip.Instances-chips},{SimChip.CreatedPins-pinCount},{ProgramImage.GraphHits},{ProgramImage.GraphBuilds},{LogicBlock.Generated},{LogicBlock.Restored}\n");
+                "load_project_ms,first_update_ms,ready_ms,frames_while_loading,compile_ms,bind_ms,plan_ms,discarded,binary_hits,reused_graphs,accepted_ms,echo_ms,step_published_ms,step_tick,sim_chips,sim_pins,graph_hits,graph_builds,generated_ops,restored_blocks,instance_bindings,route_bindings,cache_read_bytes,managed_bytes,working_set_bytes,first_publication_ms\n"+
+                $"{(loaded-openStart)*ms:F3},{(firstFrame-openStart)*ms:F3},{(prepared-openStart)*ms:F3},{loadingFrames},{project.CompileMs:F3},{project.BindMs:F3},{project.PlanMs:F3},{project.DiscardedPlans},{ProgramImage.Hits},{project.ReusedGraphs},{(accepted-openStart)*ms:F3},{(echoed-accepted)*ms:F3},{(stamp-prepared)*ms:F3},{stepTick},{SimChip.Instances-chips},{SimChip.CreatedPins-pinCount},{ProgramImage.GraphHits},{ProgramImage.GraphBuilds},{LogicBlock.Generated},{LogicBlock.Restored},"+
+                $"{DefinitionCompiler.InstanceBindings-bindings},{DefinitionCompiler.RouteBindings-routes},{ProgramImage.ReadBytes-readBytes},{GC.GetTotalMemory(false)},{WorkingSet()},{(stamp-openStart)*ms:F3}\n");
+            readBytes=ProgramImage.ReadBytes;
+            bindings=DefinitionCompiler.InstanceBindings;
+            routes=DefinitionCompiler.RouteBindings;
             chips=SimChip.Instances;
             pinCount=SimChip.CreatedPins;
             if(reopen!=0) { openingDone=true; return; }

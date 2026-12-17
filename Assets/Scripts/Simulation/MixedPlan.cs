@@ -61,7 +61,6 @@ namespace DLS.Simulation
         readonly MixedKernel kernel;
         internal int Calls,Callbacks;
         internal bool BurstExecuted=>kernel.BurstExecuted;
-        bool faulted;
 
         static Kind Opcode(SimChip c) => c.ChipType switch
         {
@@ -177,7 +176,6 @@ namespace DLS.Simulation
 
         internal Cursor Run(int limit,ref int stop,long started)
         {
-            if(faulted) throw new InvalidOperationException("Reset the failed logic callback before resuming");
             for(int i=0;i<slots.Length;i++) ReadSlot(i);
             for(int i=1;i<nodes.Length;i++)
             {
@@ -210,8 +208,7 @@ namespace DLS.Simulation
                 var gate=gates[rank];
                 for(int j=gate.Input;j<gate.Output;j++) PublishSlot(j);
                 Callbacks++;
-                try { node.Template.Extension.Execute(node,state.Tick); }
-                catch { faulted=true; throw; }
+                Simulator.InvokeExtension(node.Template.Extension,node,state.Tick);
                 for(int j=0;j<node.OutputPins.Length;j++) ReadSlot(gate.Output+j);
                 // Resume even after a slow callback. Commit the whole current
                 // tick (including later callbacks) before yielding to the UI.

@@ -17,7 +17,7 @@ namespace DLS.Simulation
             internal SimPin[] Read, Write;
             internal bool Stage, Boundary, DrawBefore, Pending;
             internal int Rank, TimerId, Degree, Level, GraphId;
-            internal int BitTable=-1,GroupEnd;
+            internal int BitTable=-1,GroupEnd,FeedbackEnd;
             internal Region Region;
             internal LogicBlock Native;
             internal SimPin Resolve;
@@ -32,6 +32,7 @@ namespace DLS.Simulation
 
         readonly SimChip root;
         readonly bool snapshot;
+        int snapshotOrdinal;
         Op[] code, spare;
         Op[] recurrent;
         Op[] clocks, keys, pulses;
@@ -60,8 +61,8 @@ namespace DLS.Simulation
             this.root=root;
             this.snapshot=snapshot;
             var ops=new List<Op>();
-            var pins=new List<SimPin>();
-            var inputs=new Dictionary<SimPin,List<SimPin>>();
+            var pins=snapshot ? new List<SimPin>() : null;
+            var inputs=snapshot ? new Dictionary<SimPin,List<SimPin>>() : null;
             var blocks=new List<Region>();
             void Add(SimChip c, SimPin[] read,SimPin[] write,bool stage=false,bool boundary=false,Region region=null)
             {
@@ -84,9 +85,17 @@ namespace DLS.Simulation
             void Emit(SimChip c)
             {
                 if((emitted++&1023)==0) checkpoint?.Invoke();
-                pins.AddRange(c.InputPins);
-                pins.AddRange(c.OutputPins);
-                if(c!=root) foreach(var p in c.OutputPins) Send(p);
+                // Only Snapshot builds the ordered resolver list. SimpleDLS
+                // records conflicts directly on the scheduled producers below.
+                if(snapshot)
+                {
+                    c.SnapshotOrdinal=snapshotOrdinal++;
+                    pins.AddRange(c.InputPins);
+                    pins.AddRange(c.OutputPins);
+                    if(c!=root) foreach(var p in c.OutputPins) Send(p);
+                }
+                if(c.ImageView && (snapshot || !DefinitionCompiler.CanExecuteImage(c.Template)))
+                    DefinitionCompiler.Materialize(c);
                 if(c.Closed && (snapshot || !Simulator.UseTables)) DefinitionCompiler.Expand(c);
                 var table=c.Template?.Table;
                 bool use=table!=null && (snapshot ? table.directOp!=null || Simulator.UseTables && table.delayTicks>1 : Simulator.UseTables);
@@ -98,6 +107,9 @@ namespace DLS.Simulation
                     Add(c,c.InputPins,c.OutputPins,true,false,r);
                     return;
                 }
+                // A former LUT may now be a routed hierarchy. Its previous
+                // sample must not overwrite live pins when the UI inspects it.
+                c.Region=null;
                 if(!snapshot && Simulator.Native && !c.IsBuiltin && c.Template?.Pure==true && !c.Template.Route &&
                     c.InputPins.Length>0 && ((c==root && !section) || c.Template.Table==null && c.Template.Children.Length>=8))
                 {
@@ -112,7 +124,7 @@ namespace DLS.Simulation
                     Add(c,c.InputPins,c.OutputPins,!DefinitionCompiler.IsRoute(c.ChipType));
                     return;
                 }
-                foreach(var p in c.InputPins) Send(p);
+                if(snapshot) foreach(var p in c.InputPins) Send(p);
                 c.Entry=ops.Count;
                 Add(c,c.InputPins,c.InputPins,false,true);
                 for(int i=0;i<c.SubChips.Length;i++) Emit(c.SubChips[snapshot ? i : c.SubChips.Length-i-1]);
@@ -157,7 +169,7 @@ namespace DLS.Simulation
             {
                 Op op=code[i];
                 op.TimerId=op.Rank=i;
-                if(snapshot && !op.Boundary && op.Chip!=null) op.Chip.Entry=i;
+                if(snapshot && op.Resolve==null) IndexSnapshotWriter(op);
                 var extension=op.Chip?.Template?.Extension;
                 op.RequiresTick=op.Chip?.ChipType==ChipType.Buzzer || extension?.NeedsTick(op.Chip)==true;
                 if(extension?.Ordered(op.Chip)==true) OrderedExtension=true;
@@ -245,6 +257,27 @@ namespace DLS.Simulation
             c.Exit=position++;
         }
 
+        // The surrounding traversal still determines the precise input
+        // values and delivery point. A pure island cannot consume PCG draws.
+        internal void EvaluateImage(SimChip chip)
+        {
+            var op=code[chip.Entry];
+            if(op.Chip!=chip || op.Native==null) throw new InvalidOperationException("Invalid native image rank");
+            op.Native.Evaluate();
+            var d=chip.Template;
+            for(int i=0;i<chip.OutputPins.Length;i++)
+            {
+                int index=d.OutputDrivers[i];
+                if(index<0) continue;
+                var address=d.Ports[index];
+                var output=chip.OutputPins[i];
+                output.latestSourceID=address[1];
+                output.latestSourceParentChipID=index<chip.InputPins.Length ? chip.ID : address[0];
+                output.lastUpdatedFrameIndex=Simulator.simulationFrame;
+                output.numInputsReceivedThisFrame=1;
+            }
+        }
+
         internal void AfterOrderPass(bool reordered)
         {
             if(reordered || reindexChildren)
@@ -260,7 +293,7 @@ namespace DLS.Simulation
                 SetRank(op,i);
                 foreach(var p in op.Write) p.Sent=false;
                 op.Region?.Invalidate();
-                op.Native?.Invalidate();
+                if(!op.Chip.ImageView) op.Native?.Invalidate();
             }
             current.MarkAll();
             calendar.Clear();
@@ -415,7 +448,7 @@ namespace DLS.Simulation
 
         void Drain(bool publishing)
         {
-            bool local=LocalLeaves && noCallbacks && !snapshot && (code.Length>64 || transitions!=null);
+            bool local=LocalLeaves && noCallbacks && !snapshot && (code.Length>64 || hasFeedback);
             if(!local) { DrainCore(publishing,false); return; }
             try { DrainCore(publishing,true); }
             finally
@@ -474,9 +507,9 @@ namespace DLS.Simulation
                     }
                     if(op.BitTable>=0)
                     {
-                        if(local && transitions!=null && transitions[rank].End!=0)
+                        if(local && op.FeedbackEnd!=0)
                         {
-                            int additional=RunFeedback(rank)-1;
+                            int additional=RunFeedback(op)-1;
                             Executed+=additional;
                             if(full) bit+=additional;
                             continue;
@@ -585,6 +618,11 @@ namespace DLS.Simulation
 
         internal void RestoreVisible(SimChip c)
         {
+            if(c.SlotView)
+            {
+                if(!c.Closed || c.ClosedInputs!=null) c.Template.Slots.Execute(c,true);
+                return;
+            }
             if(!visible.TryGetValue(c,out var level) && c.Entry>=0 && c.Entry<code.Length &&
                 code[c.Entry].Chip==c && code[c.Entry].Native is { } block)
                 visible[c]=level=new LogicBlock.VisibleLevel(block);

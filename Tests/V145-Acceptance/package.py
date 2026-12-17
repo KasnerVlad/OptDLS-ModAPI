@@ -18,9 +18,13 @@ assert manifest(prefix+'Build','test')==manifest(prefix+'Retail','release')
 assert (source/'OptDLS.exe').is_file()
 assert (source/'OptDLS_Data/Plugins/x86_64/lib_burst_generated.dll').is_file()
 dll=(source/'OptDLS_Data/Managed/DLS.dll').read_bytes()
+if (base/(prefix+'Check')/'lut-slots145.csv').exists():
+    assert manifest(prefix+'ALU','alu')==manifest(prefix+'Retail','release')
+    for key in [b'LutSlots',b'EditSnapshotConflict',b'BindSnapshotChoices']:
+        assert key in dll,key
 for key in [b'TrackResolver',b'RunFeedback',b'ArrangeIndependentBits',b'TrySnapshotSection',b'OpenRoot']:
     assert key in dll,key
-for key in [b'FrameProbe',b'Verify145',b'AluProbe',b'SimulationTests',b'PageProbe',b'FramePhases']:
+for key in [b'FrameProbe',b'Verify145',b'AluProbe',b'SimulationTests',b'PageProbe',b'FramePhases',b'FeedbackProbe']:
     assert key not in dll,key
 files=sorted(p for p in source.rglob('*') if p.is_file() and p.suffix.lower()!='.pdb' and not any('DoNotShip' in part for part in p.parts))
 if not out.exists():

@@ -13,7 +13,9 @@ namespace DLS.Simulation
         PureProgram View => fallback ??= new PureProgram(chip);
         readonly uint[][] values, history;
         readonly long[] due, changes;
-        readonly uint[] visible, live;
+        uint[] visible, live;
+        readonly uint[] immediate;
+        long lastChange;
         readonly int delay;
         readonly bool[][] pending;
         readonly int[] offsets;
@@ -28,7 +30,14 @@ namespace DLS.Simulation
             table=c.Template.Table;
             Snapshot=snapshot;
             delay=snapshot ? table.delayTicks : 1;
-            if(snapshot || table.zPolicy!="data") fallback=new PureProgram(c);
+            if(snapshot || !chip.SlotView && table.zPolicy!="data") fallback=new PureProgram(c);
+            // SimpleDLS has a single observation point. No timer, queue or
+            // editor scratch arrays are needed to execute an immediate LUT.
+            if(!snapshot)
+            {
+                immediate=new uint[c.InputPins.Length];
+                return;
+            }
             int window=delay==1 ? 1 : table.historyTicks+1;
             changes=new long[window];
             history=Enumerable.Range(0,window).Select(_=>new uint[c.InputPins.Length]).ToArray();
@@ -50,7 +59,14 @@ namespace DLS.Simulation
             for(int i=0;i<visible.Length;i++) values[pos][i]=data==null ? chip.OutputPins[i].State : data[i];
         }
 
-        internal object Checkpoint() => new { delay,start,first,count,due,values,cursor,changes,history,pending };
+        internal object Checkpoint()
+        {
+            // Keep the existing journal schema, including the two unused slots.
+            if(!Snapshot) return new { delay,start,first,count,due=new long[2],
+                values=new[]{new uint[chip.OutputPins.Length],new uint[chip.OutputPins.Length]},
+                cursor,changes=new[]{lastChange},history=new[]{immediate},pending };
+            return new { delay,start,first,count,due,values,cursor,changes,history,pending };
+        }
 
         internal void Load(Newtonsoft.Json.Linq.JObject data)
         {
@@ -59,6 +75,18 @@ namespace DLS.Simulation
             first=(int)data["first"];
             count=(int)data["count"];
             cursor=(int)data["cursor"];
+            restored=-1;
+            if(!Snapshot)
+            {
+                if(first!=0 || count!=0 || cursor!=(start<0 ? -1 : 0))
+                    throw new System.IO.InvalidDataException("Unexpected immediate LUT state");
+                lastChange=(long)data["changes"][0];
+                var row=data["history"][0].ToObject<uint[]>();
+                if(row.Length!=immediate.Length) throw new System.IO.InvalidDataException("LUT width changed");
+                row.CopyTo(immediate,0);
+                if(chip.SlotView && start>=0) chip.ClosedInputs=row;
+                return;
+            }
             if(pending!=null) data["pending"].ToObject<bool[][]>().CopyTo(pending,0);
             data["due"].ToObject<long[]>().CopyTo(due,0);
             data["changes"].ToObject<long[]>().CopyTo(changes,0);
@@ -115,9 +143,9 @@ namespace DLS.Simulation
             long now=Simulator.simulationFrame;
             if(start<0) start=now;
             cursor=0;
-            changes[0]=now;
+            lastChange=now;
             var pins=chip.InputPins;
-            var row=history[0];
+            var row=immediate;
             row[0]=pins[0].State;
             if(pins.Length==2) row[1]=pins[1].State;
             if(chip.Closed)
@@ -136,6 +164,23 @@ namespace DLS.Simulation
         {
             long now=Simulator.simulationFrame;
             bool changed=start<0;
+            if(!Snapshot)
+            {
+                var pins=chip.InputPins;
+                for(int i=0;i<pins.Length;i++)
+                {
+                    uint value=pins[i].State;
+                    changed|=immediate[i]!=value;
+                    immediate[i]=value;
+                }
+                if(!changed) return -1;
+                if(start<0) start=now;
+                cursor=0;
+                lastChange=now;
+                if(chip.Closed) chip.EvaluateClosed();
+                else if(!Simulator.UseTables || !table.Apply(chip,Simulator.Direct)) View.Run();
+                return -1;
+            }
             if(changed)
             {
                 start=now;
@@ -145,14 +190,9 @@ namespace DLS.Simulation
                     else for(int pin=0;pin<visible.Length;pin++)
                         if(i<offsets[pin]-1) Schedule(now,i,pin,table.startupEvents[i][pin]);
                 }
-                // SimpleDLS has already assigned the immutable single-driver
-                // source addresses during the ordered pass. Snapshot starts cold.
-                if(Snapshot)
-                {
-                    for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
-                    View.Run();
-                    for(int i=0;i<visible.Length;i++) chip.OutputPins[i].State=visible[i];
-                }
+                for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
+                View.Run();
+                for(int i=0;i<visible.Length;i++) chip.OutputPins[i].State=visible[i];
             }
             else for(int i=0;i<live.Length;i++) changed |= history[cursor][i]!=chip.InputPins[i].State;
             if(changed)
@@ -197,10 +237,17 @@ namespace DLS.Simulation
 
         internal void Restore()
         {
+            if(chip.SlotView)
+            {
+                if(chip.SubChips.Length!=0 && chip.ClosedInputs!=null) chip.Template.Slots.Execute(chip,true);
+                return;
+            }
             if(chip.Closed) DefinitionCompiler.Expand(chip);
             long now=Simulator.simulationFrame;
-            if(start<0 || restored==now || delay==1 && restored>=changes[cursor]) return;
+            if(start<0 || restored==now || delay==1 && restored>=(Snapshot ? changes[cursor] : lastChange)) return;
             restored=now;
+            live ??= new uint[chip.InputPins.Length];
+            visible ??= new uint[chip.OutputPins.Length];
             for(int i=0;i<live.Length;i++) live[i]=chip.InputPins[i].State;
             for(int i=0;i<visible.Length;i++) visible[i]=chip.OutputPins[i].State;
             if(delay>1)
@@ -214,8 +261,9 @@ namespace DLS.Simulation
             for(long tick=from;;tick++)
             {
                 int at=cursor;
-                while(changes[at]>tick) at=(at+changes.Length-1)%changes.Length;
-                for(int i=0;i<live.Length;i++) chip.InputPins[i].State=history[at][i];
+                if(Snapshot) while(changes[at]>tick) at=(at+changes.Length-1)%changes.Length;
+                var row=Snapshot ? history[at] : immediate;
+                for(int i=0;i<live.Length;i++) chip.InputPins[i].State=row[i];
                 if(delay==1) View.Run();
                 else replay.Tick();
                 if(tick==now) break;

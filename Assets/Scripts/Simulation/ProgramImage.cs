@@ -15,6 +15,9 @@ namespace DLS.Simulation
         readonly Definition def;
         internal string LayoutPath => Path.ChangeExtension(path,"layout");
         internal static int Hits, RejectedRecipes;
+#if SIM_TEST
+        internal static long ReadBytes;
+#endif
         // The compiler records a separate receipt when it emits native code.
         // A valid opcode substitution can pass all bounds checks and even an
         // updated in-file checksum. This detects an independently altered file,
@@ -25,7 +28,11 @@ namespace DLS.Simulation
             using var stream=File.OpenRead(Receipt);
             if(stream.Length!=hash.Length) return false;
             using var reader=new BinaryReader(stream);
-            return reader.ReadBytes(hash.Length).SequenceEqual(hash);
+            var receipt=reader.ReadBytes(hash.Length);
+#if SIM_TEST
+            ReadBytes+=receipt.Length;
+#endif
+            return receipt.SequenceEqual(hash);
         }
         internal ProgramImage(string directory,Definition def)
         {
@@ -45,6 +52,9 @@ namespace DLS.Simulation
                 if(file.Length<64 || file.Length>Limit) return false;
                 using var reader=new BinaryReader(file);
                 byte[] hash=reader.ReadBytes(32), body=reader.ReadBytes((int)file.Length-32);
+#if SIM_TEST
+                ReadBytes+=hash.Length+body.Length;
+#endif
                 using var sha=SHA256.Create();
                 if(!hash.SequenceEqual(sha.ComputeHash(body))) return false;
                 using var data=new BinaryReader(new MemoryStream(body,false));

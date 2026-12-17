@@ -32,7 +32,12 @@ namespace DLS.Simulation
 		{
 			if (IsPrepared(root)) return false;
 			bool snapshot=Model==PropagationModel.Snapshot;
-            if(root.ImageView && !DefinitionCompiler.CanExecuteImage(root.Template))
+            // An unopened native subtree has no editor objects to carry its
+            // previous outputs into Snapshot. Replay the last sampled operands
+            // before the new plan reads the individual gate states.
+            if(root==prevRootSimChip && Model!=activeModel) Plan?.RestoreViews();
+            if(DenseReference) DefinitionCompiler.MaterializeImages(root);
+            else if(root.ImageView && !DefinitionCompiler.CanExecuteImage(root.Template))
                 DefinitionCompiler.Materialize(root);
 			bool order=dirty || prevRootSimChip!=root || activeModel!=Model;
 			Plan?.DetachSignals();
@@ -73,6 +78,7 @@ namespace DLS.Simulation
 
 		internal static int RunBatch(SimChip root, DevPinInstance[] inputs, SimAudio audio, int count, ref int synchronousRequests)
 		{
+			CheckCallbackState(root);
 			long start = Stopwatch.GetTimestamp();
 			int done = 0;
 			if(inputs==null && count>1 && !needsOrderPass && !ForceFull && !DenseReference &&
@@ -168,7 +174,28 @@ namespace DLS.Simulation
 		}
 
 		public static void RunSimulationStep(SimChip rootSimChip, DevPinInstance[] inputPins, SimAudio audioState)
-			=> Step(rootSimChip,inputPins,audioState,false);
+		{
+			CheckCallbackState(rootSimChip);
+			Step(rootSimChip,inputPins,audioState,false);
+		}
+
+		// An extension can produce irreversible effects before throwing. Guard
+		// both entry points, including single steps after a failed native batch.
+		static void CheckCallbackState(SimChip root)
+		{
+			if (root.CallbackFailed)
+				throw new InvalidOperationException("Reset the failed logic callback before resuming");
+		}
+
+		internal static void InvokeExtension(LogicExtension extension, SimChip chip, long tick)
+		{
+			try { extension.Execute(chip,tick); }
+			catch
+			{
+				if (prevRootSimChip != null) prevRootSimChip.CallbackFailed = true;
+				throw;
+			}
+		}
 
 		static void Step(SimChip rootSimChip, DevPinInstance[] inputPins, SimAudio audioState,bool frozen)
 		{
@@ -253,7 +280,12 @@ namespace DLS.Simulation
 #if SIM_TEST || UNITY_EDITOR
 				OrderedChildren++;
 #endif
-				if (next.Closed)
+				if (next.ImageView)
+				{
+					Plan.EvaluateImage(next);
+					next.Sim_PropagateOutputs();
+				}
+				else if (next.Closed)
 				{
 					next.EvaluateClosed();
 					next.Sim_PropagateOutputs();
@@ -632,7 +664,7 @@ namespace DLS.Simulation
 				// ---- Bus types ----
 				default:
 				{
-					if (chip.Template?.Extension is { } extension) extension.Execute(chip,simulationFrame);
+					if (chip.Template?.Extension is { } extension) InvokeExtension(extension,chip,simulationFrame);
 					else if (ChipTypeHelper.IsBusOriginType(chip.ChipType))
 					{
 						SimPin inputPin = chip.InputPins[0];
@@ -826,6 +858,7 @@ namespace DLS.Simulation
 			ActiveSeed=seed;
 			pcg_rngState=0;
 			Revision++;
+			if (prevRootSimChip != null) prevRootSimChip.CallbackFailed = false;
 			rng = new SimulationRandom(seed);
 			prevRootSimChip = null;
 			Plan?.Dispose();

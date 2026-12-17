@@ -33,7 +33,7 @@ namespace DLS.Simulation
 		public int numInputConnections;
 		public int numInputsReceivedThisFrame;
 
-		internal int Consumer, Resolver, Fanout, BusIndex;
+		internal int Consumer, Resolver, SnapshotWriter, BusIndex;
 		internal bool Sent, DrivesConflict, Through;
 		internal uint SentValue;
 		public readonly int Width;

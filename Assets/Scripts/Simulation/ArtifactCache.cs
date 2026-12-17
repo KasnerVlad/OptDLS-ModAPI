@@ -131,6 +131,9 @@ namespace DLS.Simulation
                 using var reader=new JsonTextReader(File.OpenText(path)) { MaxDepth=48, DateParseHandling=DateParseHandling.None, CloseInput=true };
                 var doc=JObject.Load(reader);
                 if (reader.Read()) return null;
+#if SIM_TEST
+                ProgramImage.ReadBytes+=new FileInfo(path).Length;
+#endif
                 string checksum=(string)doc["payloadHash"];
                 doc.Remove("payloadHash");
                 if (Hash(doc)!=checksum) return null;

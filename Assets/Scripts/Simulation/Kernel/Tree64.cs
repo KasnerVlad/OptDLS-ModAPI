@@ -101,6 +101,26 @@ namespace DLS.Kernel
 
         public bool Contains(int rank) => ((single ? leafWord : words[rank>>6]) & (1UL<<(rank&63)))!=0;
 
+        // A structural edit may reassign a sparse subset of ranks. Remove
+        // exactly the requested bit without consuming another ready operation.
+        public bool Unmark(int rank)
+        {
+            if ((uint)rank>=Layout.Count) throw new ArgumentOutOfRangeException(nameof(rank));
+            ulong bit=1UL<<rank;
+            if(single)
+            {
+                bool present=(leafWord & bit)!=0;
+                leafWord &= ~bit;
+                return present;
+            }
+            int leaf=rank>>6;
+            ulong word=words[leaf];
+            if((word & bit)==0) return false;
+            words[leaf]=word &= ~bit;
+            if(word==0) ClearParents(leaf);
+            return true;
+        }
+
         public int FirstChunk()
         {
             if(single) return leafWord==0 ? -1 : 0;

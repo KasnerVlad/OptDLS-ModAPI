@@ -5,11 +5,23 @@ $root=(Resolve-Path "$PSScriptRoot\..\..").Path
 if ($Tag -notmatch '^[A-Za-z0-9_-]+$') {throw 'Bad run identifier'}
 $project="$PSScriptRoot\scratch\project"
 $out="$PSScriptRoot\$Tag"
-if($Mode -in 'alu','oldalu') {
+if($Mode -in 'alu','oldalu','warmalu','feedback') {
     $workload=($Tag -split '-')[1]
     $ref=@{Mix='M250-1';Short='M16-1';Held='Held'}[$workload]
     python "$PSScriptRoot\instrument.py" trial $ref $Tag
     if($LASTEXITCODE) {throw 'Invalid ALU input'}
+    if ($Mode -in 'warmalu','feedback') {
+        $cold=$Tag -replace '-[A-Za-z]+-(\d+)$', '-alu-$1'
+        if ($Mode -eq 'feedback') { $cold="RC6-$workload-alu-1" }
+        if ($cold -eq $Tag -or !(Select-String -Path "$PSScriptRoot\$cold\player.log" -SimpleMatch ALU_OK -Quiet)) {
+            throw "Missing valid cold trial for $Tag"
+        }
+        foreach ($part in 'Compiled','LUT') {
+            $cache="$PSScriptRoot\$cold\scratch\Projects\32-bit Computer\$part"
+            Copy-Item -LiteralPath $cache -Destination "$out\scratch\Projects\32-bit Computer" -Recurse
+        }
+        $Mode='alu'
+    }
 } elseif($Mode -eq 'repeat') {
     if(!(Test-Path "$out\cold-opening.csv")) {throw 'Missing first run'}
     $Mode='frame'
@@ -17,7 +29,7 @@ if($Mode -in 'alu','oldalu') {
 $bin="$project\Builds\Candidate\Sim.exe"
 $opts="-batchmode -nographics -simTests ""$out"""
 $ok='SIM_TEST_OK'
-if ($Mode -in 'build','release','diagnose','alubuild') {
+if ($Mode -in 'build','release','diagnose','alubuild','feedbackbuild','bindingbuild') {
     if (!(Test-Path "$project\Assets")) {
         New-Item -ItemType Directory -Force -Path $project | Out-Null
         foreach ($dir in 'ProjectSettings','Packages','Assets') {Copy-Item -LiteralPath "$root\$dir" -Destination $project -Recurse}
@@ -32,10 +44,10 @@ if ($Mode -in 'build','release','diagnose','alubuild') {
         "$hash  $rel"
     } | Set-Content "$out\source.sha256" -Encoding UTF8
     $method=if ($Mode -eq 'release') {'Release145'} else {'Candidate'}
-    if($Mode -in 'diagnose','alubuild') {
+    if($Mode -in 'diagnose','alubuild','feedbackbuild','bindingbuild') {
         python "$PSScriptRoot\instrument.py" $Mode
         if($LASTEXITCODE){throw 'Instrumentation failed'}
-        if($Mode -eq 'alubuild'){$method='Release'}
+        if($Mode -in 'alubuild','feedbackbuild'){$method='Release'}
     }
     $bin='D:\Unity\Versions\6000.3.22f1\Editor\Unity.exe'
     $opts="-batchmode -quit -projectPath ""$project"" -executeMethod SimulationBuild.$method"
@@ -48,7 +60,8 @@ if ($Mode -in 'build','release','diagnose','alubuild') {
     }
     $opts="-screen-fullscreen 0 -screen-width 1280 -screen-height 720 -force-d3d11 -aluOut ""$out"""
     $ok='ALU_OK'
-} elseif ($Mode -in 'frame','probe') {
+} elseif ($Mode -in 'frame','probe','bindingprobe') {
+    if($Mode -eq 'bindingprobe') { $bin="$project\Builds\Bindings\Sim.exe" }
     if($Mode -eq 'probe') { $bin="$project\Builds\OS\Sim.exe" }
     $source="$root\Tests\V14-IdleFinal\scratch\Projects\32-bit Computer"
     if (!(Test-Path -LiteralPath $source)) { throw 'Missing fixture' }
@@ -67,7 +80,7 @@ $opts+=" $Extra -logFile ""$out\player.log"""
 "$bin $opts" | Set-Content "$out\command.txt" -Encoding UTF8
 $proc=Start-Process -FilePath $bin -ArgumentList $opts -WindowStyle Hidden -PassThru -WorkingDirectory $root
 $proc.WaitForExit()
-if($Mode -in 'diagnose','alubuild') {
+if($Mode -in 'diagnose','alubuild','feedbackbuild','bindingbuild') {
     python "$PSScriptRoot\instrument.py" reset
     if($LASTEXITCODE){throw 'Could not restore test copy'}
 }

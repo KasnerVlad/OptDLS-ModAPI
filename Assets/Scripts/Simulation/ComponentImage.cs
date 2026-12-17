@@ -28,6 +28,9 @@ namespace DLS.Simulation
                     using var sha=SHA256.Create();
                     var digest=reader.ReadBytes(32);
                     var bytes=reader.ReadBytes((int)length-32);
+#if SIM_TEST
+                    ReadBytes+=digest.Length+bytes.Length;
+#endif
                     if(!digest.SequenceEqual(sha.ComputeHash(bytes))) throw new InvalidDataException();
                     using var r=new BinaryReader(new MemoryStream(bytes,false));
                     if(r.ReadInt32()!=0x53434344 || r.ReadInt32()!=Format || r.ReadInt32()!=n)

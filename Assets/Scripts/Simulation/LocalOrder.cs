@@ -15,7 +15,8 @@ namespace DLS.Simulation
             op.Rank=rank;
             if(timerRanks==null) op.TimerId=rank;
             else timerRanks[op.TimerId]=rank;
-            foreach(var p in op.Read) p.Consumer=rank;
+            if(op.Resolve!=null) op.Resolve.Resolver=rank;
+            else foreach(var p in op.Read) p.Consumer=rank;
         }
 
         // A connected input becomes ready on its last delivery. In a fixed

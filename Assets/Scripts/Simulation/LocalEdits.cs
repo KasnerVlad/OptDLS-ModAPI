@@ -9,47 +9,98 @@ namespace DLS.Simulation
     // wires have independent entries; deleting one must not delete the other.
     internal sealed class EditableGraph
     {
-        List<int>[] forward;
-        bool shared;
-        List<int>[] reverse;
-        int[] component;
-        readonly Dictionary<int,HashSet<int>> members=new();
-        readonly Stack<int> vacant=new();
-        internal int Visited, Changed, Count;
+        // Shared across openings. Build the reverse index once, before the
+        // plan is published. Preserve duplicate edges in both directions.
+        internal sealed class Image
+        {
+            internal readonly List<int>[] Forward;
+            internal readonly int[] Component, Offsets, Reverse;
+            internal readonly int Count;
 
-        internal EditableGraph(List<int>[] edges,int[] components,int count,bool shared=false)
-        {
-            this.shared=shared;
-            forward=edges;
-            component=components;
-            Count=count;
-        }
-        void Index()
-        {
-            reverse=new List<int>[forward.Length];
-            for(int i=0;i<forward.Length;i++)
+            internal Image(List<int>[] edges,int[] components,int count,Action checkpoint=null)
             {
-                int c=component[i];
-                if(c!=i)
+                Forward=edges;
+                Component=components;
+                Count=count;
+                Offsets=new int[edges.Length+1];
+                for(int i=0;i<edges.Length;i++)
                 {
-                    if(!members.TryGetValue(c,out var set)) members.Add(c,set=new HashSet<int>{c});
-                    set.Add(i);
+                    if((i&4095)==0) checkpoint?.Invoke();
+                    foreach(int target in edges[i]) Offsets[target]++;
                 }
-                foreach(int j in forward[i]) (reverse[j]??=new List<int>()).Add(i);
+                int size=0;
+                for(int i=0;i<edges.Length;i++) Offsets[i]=size=checked(size+Offsets[i]);
+                Offsets[edges.Length]=size;
+                Reverse=new int[size];
+                // End cursors become start offsets. No temporary cursor array.
+                for(int i=edges.Length-1;i>=0;i--)
+                {
+                    if((i&4095)==0) checkpoint?.Invoke();
+                    foreach(int target in edges[i]) Reverse[--Offsets[target]]=i;
+                }
             }
         }
-        HashSet<int> Visit(int start,List<int>[] links,HashSet<int> limit=null)
+
+        readonly Image image;
+        readonly Dictionary<int,List<int>> forward=new(), reverse=new();
+        readonly Dictionary<int,int> component=new();
+        readonly Stack<int> vacant=new();
+        int highWater;
+        internal int Visited, Changed, Count;
+        internal int PrivateRows => forward.Count+reverse.Count;
+        internal int PrivateLabels => component.Count;
+
+        internal EditableGraph(Image image)
+        {
+            this.image=image;
+            Count=image.Count;
+            highWater=image.Forward.Length;
+        }
+
+        List<int> Targets(int id) => forward.TryGetValue(id,out var row) ? row :
+            id<image.Forward.Length ? image.Forward[id] : null;
+
+        List<int> Writable(int id,bool incoming)
+        {
+            var rows=incoming ? reverse : forward;
+            if(rows.TryGetValue(id,out var row)) return row;
+            if(id>=image.Forward.Length) row=new List<int>();
+            else if(!incoming) row=new List<int>(image.Forward[id]);
+            else
+            {
+                int start=image.Offsets[id], end=image.Offsets[id+1];
+                row=new List<int>(end-start);
+                for(int i=start;i<end;i++) row.Add(image.Reverse[i]);
+            }
+            rows.Add(id,row);
+            return row;
+        }
+
+        HashSet<int> Visit(int start,bool incoming=false,HashSet<int> limit=null,int group=-1)
         {
             var seen=new HashSet<int>{start};
             var todo=new Stack<int>();
             todo.Push(start);
+            void Push(int j)
+            {
+                if((limit==null || limit.Contains(j)) && (group<0 || ComponentOf(j)==group) &&
+                    seen.Add(j)) todo.Push(j);
+            }
             while(todo.Count!=0)
             {
                 int i=todo.Pop();
                 Visited++;
-                if(links[i]==null) continue;
-                foreach(int j in links[i])
-                    if((limit==null || limit.Contains(j)) && seen.Add(j)) todo.Push(j);
+                if(!incoming)
+                {
+                    var targets=Targets(i);
+                    if(targets!=null) foreach(int j in targets) Push(j);
+                }
+                else if(reverse.TryGetValue(i,out var sources))
+                {
+                    foreach(int j in sources) Push(j);
+                }
+                else if(i<image.Forward.Length)
+                    for(int k=image.Offsets[i];k<image.Offsets[i+1];k++) Push(image.Reverse[k]);
             }
             return seen;
         }
@@ -57,41 +108,39 @@ namespace DLS.Simulation
         {
             // Keep multiplicities when two nested paths reach the same stage.
             var delta=new Dictionary<int,int>();
-            foreach(int i in forward[source]) delta[i]=delta.GetValueOrDefault(i)-1;
+            var original=Targets(source);
+            if(original!=null) foreach(int i in original) delta[i]=delta.GetValueOrDefault(i)-1;
             foreach(int i in targets) delta[i]=delta.GetValueOrDefault(i)+1;
             foreach(var pair in delta)
                 for(int n=0;n<Math.Abs(pair.Value);n++) Edit(source,pair.Key,pair.Value>0);
         }
 
-        internal int ComponentOf(int id) => component[id];
+        int InitialLabel(int id) => id<image.Component.Length ? image.Component[id] : id;
+        internal int ComponentOf(int id) => component.TryGetValue(id,out int c) ? c : InitialLabel(id);
 
-        internal void Reserve(int count)
+        void Relabel(int id,int label)
         {
-            int extra=count-vacant.Count;
-            if(extra<=0) return;
-            int first=forward.Length;
-            Array.Resize(ref forward,first+extra);
-            Array.Resize(ref component,first+extra);
-            if(reverse!=null) Array.Resize(ref reverse,first+extra);
-            for(int i=first+extra-1;i>=first;i--)
-            {
-                forward[i]=new List<int>();
-                component[i]=i;
-                vacant.Push(i);
-            }
+            if(label==InitialLabel(id)) component.Remove(id);
+            else component[id]=label;
         }
 
         internal int AddVertex()
         {
             Count++;
-            return vacant.Pop();
+            return vacant.Count!=0 ? vacant.Pop() : highWater++;
         }
 
         internal bool RemoveVertex(int id)
         {
-            if(reverse==null) Index();
-            if(forward[id].Count!=0 || reverse[id]?.Count>0 || component[id]!=id || members.ContainsKey(id))
-                return false;
+            if(Targets(id)?.Count>0 || ComponentOf(id)!=id) return false;
+            if(reverse.TryGetValue(id,out var row) ? row.Count!=0 :
+               id<image.Forward.Length && image.Offsets[id]!=image.Offsets[id+1]) return false;
+            // An empty override must survive slot reuse if the image had edges.
+            if(id>=image.Forward.Length)
+            {
+                forward.Remove(id);
+                reverse.Remove(id);
+            }
             vacant.Push(id);
             Count--;
             return true;
@@ -100,56 +149,47 @@ namespace DLS.Simulation
         internal void Edit(int a,int b,bool adding)
         {
             Visited=Changed=0;
-            if(shared)
-            {
-                component=(int[])component.Clone();
-                forward=forward.Select(row=>new List<int>(row)).ToArray();
-                shared=false;
-            }
-            if(reverse==null) Index();
-            int ca=component[a], cb=component[b];
+            int ca=ComponentOf(a), cb=ComponentOf(b);
+            var outputs=Writable(a,false);
+            var inputs=Writable(b,true);
             if(adding)
             {
-                forward[a].Add(b);
-                (reverse[b]??=new List<int>()).Add(a);
+                outputs.Add(b);
+                inputs.Add(a);
                 if(ca==cb) return;
-                var possible=Visit(b,forward);
+                var possible=Visit(b);
                 if(!possible.Contains(a)) return;
-                var merged=Visit(a,reverse,possible);
+                var merged=Visit(a,true,possible);
                 var replaced=new HashSet<int>();
-                foreach(int i in merged) replaced.Add(component[i]);
-                foreach(int id in replaced) members.Remove(id);
+                foreach(int i in merged) replaced.Add(ComponentOf(i));
                 Count-=replaced.Count-1;
-                foreach(int i in merged) component[i]=ca;
-                members[ca]=merged;
+                foreach(int i in merged) Relabel(i,ca);
                 Changed=merged.Count;
             }
             else
             {
-                forward[a].Remove(b);
-                reverse[b].Remove(a);
-                if(ca!=cb || !members.TryGetValue(ca,out var previous)) return;
-                // A remaining path from a to b replaces the deleted edge.
-                if(Visit(a,forward,previous).Contains(b)) return;
-                int[] ids=previous.ToArray();
+                if(!outputs.Remove(b) || !inputs.Remove(a))
+                    throw new InvalidOperationException("Missing graph edge");
+                if(ca!=cb || a==b) return;
+                if(Visit(a,group:ca).Contains(b)) return;
+                // Any simple path from b in the old SCC avoids a->b.
+                // Thus b still reaches every member after removing that edge.
+                int[] ids=Visit(b,group:ca).ToArray();
                 var local=new Dictionary<int,int>();
                 for(int i=0;i<ids.Length;i++) local.Add(ids[i],i);
                 var edges=new List<int>[ids.Length];
                 for(int i=0;i<ids.Length;i++)
                 {
                     edges[i]=new List<int>();
-                    foreach(int dest in forward[ids[i]])
+                    foreach(int dest in Targets(ids[i]))
                         if(local.TryGetValue(dest,out var to)) edges[i].Add(to);
                 }
                 var split=DefinitionCompiler.Components(edges);
-                members.Remove(ca);
                 Count--;
                 for(int i=0;i<ids.Length;i++)
                 {
-                    int c=component[ids[i]]=ids[split[i]];
-                    if(c==ids[i]) { Count++; continue; }
-                    if(!members.TryGetValue(c,out var set)) members.Add(c,set=new HashSet<int>{c});
-                    set.Add(ids[i]);
+                    Relabel(ids[i],ids[split[i]]);
+                    if(split[i]==i) Count++;
                 }
                 Changed=ids.Length;
             }
@@ -192,7 +232,6 @@ namespace DLS.Simulation
             LastReused=code.Length-drop;
             if(added!=null)
             {
-                Graph.Reserve(insert);
                 foreach(var op in section.code) op.GraphId=Graph.AddVertex();
                 section.code.CopyTo(revised,at);
                 native.AddRange(section.native);
@@ -266,6 +305,45 @@ namespace DLS.Simulation
         // A disconnected subtree can be compiled independently in Snapshot.
         // Keep the route and stage partitions distinct and carry outstanding
         // work by operation identity, even when the same editor ID is reused.
+        // Splice a rank and retain pending work, including both tick phases
+        // and timer deadlines. A new operation has no corresponding old slot.
+        void ReplaceSnapshotRanks(Op[] replacement)
+        {
+            var layout=new DLS.Kernel.Tree64Layout(replacement.Length);
+            var live=new DLS.Kernel.Tree64(layout);
+            DLS.Kernel.Tree64 later=null;
+            DLS.Kernel.Calendar timers=null;
+            try
+            {
+                later=new DLS.Kernel.Tree64(layout);
+                timers=new DLS.Kernel.Calendar(replacement.Length);
+                for(int i=0;i<replacement.Length;i++)
+                {
+                    var op=replacement[i];
+                    if((uint)op.Rank>=code.Length || code[op.Rank]!=op) { live.Mark(i); continue; }
+                    if(current.Contains(op.Rank)) live.Mark(i);
+                    if(next.Contains(op.Rank)) later.Mark(i);
+                    long due=calendar.Deadline(op.TimerId);
+                    if(due>=0) timers.Schedule(i,due);
+                }
+            }
+            catch { live.Dispose(); later?.Dispose(); timers?.Dispose(); throw; }
+            current.Dispose();
+            next.Dispose();
+            calendar.Dispose();
+            current=live;
+            next=later;
+            calendar=timers;
+            code=replacement;
+            buffer=new Op[code.Length];
+            for(int i=0;i<code.Length;i++)
+            {
+                var op=code[i];
+                SetRank(op,i);
+                if(op.Resolve==null) IndexSnapshotWriter(op);
+            }
+        }
+
         bool TrySnapshotSection(SimChip owner,SimChip added,int removed)
         {
             if(!LocalEnabled || owner!=root || single!=null || !noCallbacks || conflicts.Count!=0 ||
@@ -287,43 +365,16 @@ namespace DLS.Simulation
             var extra=section?.code ?? Array.Empty<Op>();
             var replacement=retained.Where(o=>!o.Stage).Concat(extra.Where(o=>!o.Stage))
                 .Concat(retained.Where(o=>o.Stage)).Concat(extra.Where(o=>o.Stage)).ToArray();
-            var layout=new DLS.Kernel.Tree64Layout(replacement.Length);
-            var live=new DLS.Kernel.Tree64(layout);
-            DLS.Kernel.Tree64 later=null;
-            DLS.Kernel.Calendar timers=null;
-            try
+            if(section!=null)
             {
-                later=new DLS.Kernel.Tree64(layout);
-                timers=new DLS.Kernel.Calendar(replacement.Length);
-                for(int i=0;i<replacement.Length;i++)
-                {
-                    var op=replacement[i];
-                    if((uint)op.Rank>=code.Length || code[op.Rank]!=op) { live.Mark(i); continue; }
-                    if(current.Contains(op.Rank)) live.Mark(i);
-                    if(next.Contains(op.Rank)) later.Mark(i);
-                    long due=calendar.Deadline(op.TimerId);
-                    if(due>=0) timers.Schedule(i,due);
-                }
+                foreach(var op in extra)
+                    if(!op.Boundary || op.Write==op.Chip.InputPins) op.Chip.SnapshotOrdinal+=snapshotOrdinal;
+                snapshotOrdinal+=section.snapshotOrdinal;
             }
-            catch { live.Dispose(); later?.Dispose(); timers?.Dispose(); throw; }
+            ReplaceSnapshotRanks(replacement);
             if(added!=null) { root.AddSubChip(child); SectionsAdded++; }
             else { root.RemoveSubChip(removed); SectionsRemoved++; }
             LastReused=retained.Length;
-            current.Dispose();
-            next.Dispose();
-            calendar.Dispose();
-            current=live;
-            next=later;
-            calendar=timers;
-            code=replacement;
-            buffer=new Op[code.Length];
-            for(int i=0;i<code.Length;i++)
-            {
-                var op=code[i];
-                SetRank(op,i);
-                if(!op.Boundary || op.Write==op.Chip.InputPins) op.Chip.Entry=i;
-                else op.Chip.Exit=i;
-            }
             regions=code.Where(o=>o.Region!=null).Select(o=>o.Region).ToArray();
             keys=code.Where(o=>o.Chip.ChipType==ChipType.Key).ToArray();
             pulses=code.Where(o=>o.Chip.ChipType==ChipType.Pulse).ToArray();
@@ -416,6 +467,210 @@ namespace DLS.Simulation
             return targets;
         }
 
+        // A single-driver route has exactly one predecessor per input.
+        // Store its current rank on the receiving pin, including across
+        // hierarchy boundaries. Resolver ranks are owned by the conflict plan.
+        static void IndexSnapshotWriter(Op op)
+        {
+            if(!op.Boundary || op.Write==op.Chip.InputPins) op.Chip.Entry=op.Rank;
+            else op.Chip.Exit=op.Rank;
+            foreach(var source in op.Write)
+            foreach(var dest in source.ConnectedTargetPins)
+                if(dest.numInputConnections==1) dest.SnapshotWriter=op.Rank;
+        }
+
+        int SnapshotSourceRank(SimPin output)
+        {
+            var owner=output.parentChip;
+            if(owner==root) return output.Consumer;
+            int entry=owner.Entry;
+            if((uint)entry>=code.Length || code[entry].Chip!=owner) return -1;
+            return !output.isInput && code[entry].Boundary ? owner.Exit : entry;
+        }
+
+        internal int RouteReorders, LastRouteRanks, LastRouteVisits, ResolverMoves;
+
+        // Insert writer -> reader against the current zero-delay ordering.
+        // Only predecessors of writer and successors of reader inside the
+        // inverted interval can violate topological order. Keep the other
+        // ranks fixed, even when a long unrelated branch lies between them.
+        bool ReorderSnapshotRoutes(int writer,int reader)
+        {
+            if(!noCallbacks || commitCount!=0 || reader==writer) return false;
+            var before=new HashSet<int>();
+            var after=new HashSet<int>();
+            var work=new Stack<int>();
+            work.Push(reader);
+            while(work.Count>0)
+            {
+                int rank=work.Pop();
+                if(rank==writer) return false; // Ambiguous zero-delay loop.
+                if(rank>writer || !after.Add(rank)) continue;
+                var op=code[rank];
+                LastRouteVisits++;
+                if(op.Resolve!=null)
+                {
+                    if(op.Resolve.Consumer<=writer) work.Push(op.Resolve.Consumer);
+                    continue;
+                }
+                foreach(var source in op.Write)
+                foreach(var target in source.ConnectedTargetPins)
+                {
+                    int nextRank=target.numInputConnections>1 ? target.Resolver : target.Consumer;
+                    if(nextRank<=writer) work.Push(nextRank);
+                }
+            }
+            work.Push(writer);
+            while(work.Count>0)
+            {
+                int rank=work.Pop();
+                if(after.Contains(rank)) return false;
+                if(!before.Add(rank)) continue;
+                var op=code[rank];
+                LastRouteVisits++;
+                foreach(var pin in op.Read)
+                {
+                    if(op.Resolve==null && pin.numInputConnections==0) continue;
+                    int parent=op.Resolve!=null ? SnapshotSourceRank(pin) :
+                        pin.numInputConnections>1 ? pin.Resolver : pin.SnapshotWriter;
+                    if((uint)parent>=code.Length) return false;
+                    if(parent>=reader && !code[parent].Stage) work.Push(parent);
+                }
+            }
+
+            // Both sets are disjoint. A predecessor cannot move ahead of
+            // one of its own inputs and a successor cannot pass a consumer.
+            int[] ranks=before.Concat(after).OrderBy(r=>r).ToArray();
+            var moved=new (Op op,bool now,bool later)[ranks.Length];
+            int lo=0,hi=before.Count;
+            foreach(int rank in ranks)
+            {
+                var op=code[rank];
+                if(op.Stage || calendar.Deadline(op.TimerId)>=0) return false;
+                moved[before.Contains(rank) ? lo++ : hi++]=(op,current.Contains(rank),next.Contains(rank));
+            }
+            foreach(int rank in ranks)
+            {
+                current.Unmark(rank);
+                next.Unmark(rank);
+            }
+            for(int i=0;i<ranks.Length;i++)
+            {
+                int rank=ranks[i];
+                var (op,now,later)=moved[i];
+                code[rank]=op;
+                // The conflict list and driver order, hence PCG offsets,
+                // stay intact. Only the queue position of a resolver moves.
+                if(op.Resolve!=null && op.Rank!=rank) ResolverMoves++;
+                SetRank(op,rank);
+                if(op.Resolve==null) IndexSnapshotWriter(op);
+                if(now) current.Mark(rank);
+                if(later) next.Mark(rank);
+            }
+            LastRouteRanks=ranks.Length;
+            RouteReorders++;
+            return true;
+        }
+
+        // Snapshot assigns draws in definition traversal order, independent of
+        // topological rank. The same order applies to sources within one net.
+        static int CompareSnapshotPins(SimPin a,SimPin b)
+        {
+            int cmp=a.parentChip.SnapshotOrdinal.CompareTo(b.parentChip.SnapshotOrdinal);
+            if(cmp!=0) return cmp;
+            if(a.isInput!=b.isInput) return a.isInput ? -1 : 1;
+            var pins=a.isInput ? a.parentChip.InputPins : a.parentChip.OutputPins;
+            return Array.IndexOf(pins,a).CompareTo(Array.IndexOf(pins,b));
+        }
+
+        internal int ResolverAdds, ResolverRemoves, ResolverUpdates;
+        internal static bool EditSnapshotBuses=Array.IndexOf(Environment.GetCommandLineArgs(),"-rebuildSnapshotBuses")<0;
+
+        bool EditSnapshotConflict(SimPin input,SimPin output,PinAddress from,PinAddress to,int writer,bool adding)
+        {
+            if(!EditSnapshotBuses || !noCallbacks || commitCount!=0 || input.Driver!=null) return false;
+            int count=input.numInputConnections;
+            Op resolver=null;
+            var sources=new List<SimPin>(count+1);
+            if(count==1)
+            {
+                if(!adding || (uint)input.SnapshotWriter>=code.Length) return false;
+                var old=Array.Find(code[input.SnapshotWriter].Write,p=>Array.IndexOf(p.ConnectedTargetPins,input)>=0);
+                if(old==null) return false;
+                sources.Add(old);
+            }
+            else
+            {
+                if((uint)input.Resolver>=code.Length) return false;
+                resolver=code[input.Resolver];
+                if(resolver.Resolve!=input || resolver.Read.Length!=count) return false;
+                sources.AddRange(resolver.Read);
+            }
+            if(adding)
+            {
+                int reader=resolver?.Rank ?? input.Consumer;
+                if(!code[reader].Stage && !code[writer].Stage && writer>=reader &&
+                   !ReorderSnapshotRoutes(writer,reader)) return false;
+                int pos=sources.FindIndex(p=>CompareSnapshotPins(output,p)<0);
+                sources.Insert(pos<0 ? sources.Count : pos,output);
+            }
+            else if(!sources.Remove(output)) return false;
+
+            if(resolver==null)
+            {
+                // Place before the reader and after all non-stage sources.
+                // Stages publish in a separate pass, after all evaluations.
+                int rank=input.Consumer;
+                if(code[rank].Stage) while(rank>0 && code[rank-1].Stage) rank--;
+                resolver=new Op { Rank=-1, Resolve=input, Write=new[]{input} };
+                var expanded=new Op[code.Length+1];
+                Array.Copy(code,expanded,rank);
+                expanded[rank]=resolver;
+                Array.Copy(code,rank,expanded,rank+1,code.Length-rank);
+                ReplaceSnapshotRanks(expanded);
+                int pos=conflicts.FindIndex(o=>CompareSnapshotPins(input,o.Resolve)<0);
+                conflicts.Insert(pos<0 ? conflicts.Count : pos,resolver);
+                ResolverAdds++;
+            }
+            else if(sources.Count==1)
+            {
+                int rank=resolver.Rank;
+                var reduced=new Op[code.Length-1];
+                Array.Copy(code,reduced,rank);
+                Array.Copy(code,rank+1,reduced,rank,reduced.Length-rank);
+                ReplaceSnapshotRanks(reduced);
+                conflicts.Remove(resolver);
+                resolver=null;
+                ResolverRemoves++;
+            }
+            else ResolverUpdates++;
+
+            if(adding) root.AddConnection(from,to);
+            else root.RemoveConnection(from,to);
+            if(resolver==null)
+            {
+                input.Resolver=-1;
+                input.SnapshotWriter=SnapshotSourceRank(sources[0]);
+                sources[0].Sent=false;
+                current.Mark(input.SnapshotWriter);
+            }
+            else
+            {
+                input.SnapshotWriter=-1;
+                resolver.Read=sources.ToArray();
+                resolver.Choices=new bool[sources.Count-1];
+                resolver.Previous=new uint[sources.Count];
+                resolver.Reusable=false;
+                current.Mark(resolver.Rank);
+            }
+            BindSnapshotChoices();
+            current.Mark(input.Consumer);
+            Mixed=null;
+            LocalChanges++;
+            EditFallback=null;
+            return true;
+        }
+
         internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding)
         {
             bool Reject(string reason) { EditFallback=reason; return false; }
@@ -423,21 +678,26 @@ namespace DLS.Simulation
             {
                 var input=chip.GetSimPinFromAddressWithChip(to).pin;
                 var output=chip.GetSimPinFromAddressWithChip(from).pin;
-                // Stages cut the zero-delay path. A route-to-route edge is
-                // local only if the current order is still topological.
-                int writer=output.parentChip==root ? output.Consumer : output.parentChip.Entry;
+                LastRouteRanks=LastRouteVisits=0;
+                int writer=SnapshotSourceRank(output);
                 if((uint)writer>=code.Length || code[writer].Chip!=output.parentChip ||
                     Array.IndexOf(code[writer].Write,output)<0)
                     writer=Array.FindIndex(code,o=>o.Chip==output.parentChip && Array.IndexOf(o.Write,output)>=0);
                 if(output.isInput==(output.parentChip==root) && input.isInput==(input.parentChip!=root) &&
-                    input.numInputConnections==(adding?0:1) && (uint)writer<code.Length &&
-                    (code[input.Consumer].Stage || code[writer].Stage || writer<input.Consumer) &&
+                    input.numInputConnections>=(adding?0:1) && (uint)writer<code.Length &&
                     code[input.Consumer].Chip==input.parentChip && code[writer].Chip==output.parentChip &&
                     Array.IndexOf(code[writer].Write,output)>=0 &&
                     (adding || output.ConnectedTargetPins.Contains(input)))
                 {
+                    if(input.numInputConnections>(adding?0:1))
+                        return EditSnapshotConflict(input,output,from,to,writer,adding) || Reject("snapshot conflict");
+                    var producerOp=code[writer];
+                    if(adding && !code[input.Consumer].Stage && !producerOp.Stage && writer>=input.Consumer &&
+                        !ReorderSnapshotRoutes(writer,input.Consumer)) return Reject("snapshot route order");
+                    writer=producerOp.Rank;
                     if(adding) chip.AddConnection(from,to);
                     else chip.RemoveConnection(from,to);
+                    input.SnapshotWriter=adding ? writer : -1;
                     output.Sent=false;
                     current.Mark(input.Consumer);
                     current.Mark(writer);

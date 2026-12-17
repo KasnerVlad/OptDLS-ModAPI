@@ -16,9 +16,9 @@ namespace DLS.Simulation
         // definition can reuse this layout. Mutable edits copy before writing.
         internal sealed class LinkImage
         {
-            internal List<int>[] Edges;
-            internal int[] Components;
+            internal EditableGraph.Image Graph;
             internal int Count,Feedback;
+            internal bool Tables,Native;
             internal (int rank,int source,int target)[] Aliases;
         }
 
@@ -26,7 +26,8 @@ namespace DLS.Simulation
         {
             var template=checkpoint!=null && root.Template?.Interactive==true && order==null &&
                 Simulator.ShareSignals ? root.Template : null;
-            if(template?.WarmLinks is { } cached && cached.Edges.Length==code.Length)
+            if(template?.WarmLinks is { } cached && cached.Graph.Forward.Length==code.Length &&
+                cached.Tables==Simulator.UseTables && cached.Native==Simulator.Native)
             {
                 for(int i=0;i<code.Length;i++) code[i].GraphId=i;
                 foreach(var (rank,source,target) in cached.Aliases)
@@ -37,7 +38,7 @@ namespace DLS.Simulation
                 Components=cached.Count;
                 FeedbackEdges=cached.Feedback;
                 if(LocalEnabled && code.Length>1 && code[0].Boundary)
-                    Graph=new EditableGraph(cached.Edges,cached.Components,Components,true);
+                    Graph=new EditableGraph(cached.Graph);
                 return;
             }
             var edges=new List<int>[code.Length];
@@ -89,8 +90,9 @@ namespace DLS.Simulation
             // Never alias a delayed write, a resolver, a feedback edge or a
             // boundary whose delivery may be later than the producer's write.
             if(order!=null || !Simulator.ShareSignals) return;
-            if(LocalEnabled && code.Length>1 && code[0].Boundary)
-                Graph=new EditableGraph(edges,component,Components,template!=null);
+            bool editable=LocalEnabled && code.Length>1 && code[0].Boundary;
+            var graph=editable || template!=null ? new EditableGraph.Image(edges,component,Components,checkpoint) : null;
+            if(editable) Graph=new EditableGraph(graph);
             var locations=template==null ? null : new List<(int,int,int)>();
             foreach(var op in code)
             {
@@ -113,8 +115,8 @@ namespace DLS.Simulation
                 }
             }
             if(template!=null)
-                template.WarmLinks=new LinkImage { Edges=edges,Components=component,Count=Components,
-                    Feedback=FeedbackEdges,Aliases=locations.ToArray() };
+                template.WarmLinks=new LinkImage { Graph=graph,Count=Components,
+                    Tables=Simulator.UseTables,Native=Simulator.Native,Feedback=FeedbackEdges,Aliases=locations.ToArray() };
         }
 
         void BindSignals()

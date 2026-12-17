@@ -14,21 +14,23 @@ namespace DLS.Simulation
 		public readonly int ID;
 		internal Definition Template;
 		internal Region Region;
-		internal bool Closed;
+		internal bool Closed, CallbackFailed;
         // A precompiled pure root and its editor projections have no live wires.
         // Materialize them only when crossing into the editable representation.
-        internal bool ImageView;
+        internal bool ImageView, SlotView;
+        internal uint[] SlotValues;
 
         internal void EnsureViewChildren()
         {
-            if(!ImageView || SubChips.Length!=0) return;
+            if(!(ImageView || SlotView) || SubChips.Length!=0) return;
             var children=new SimChip[Template.Children.Length];
             for(int i=0;i<children.Length;i++)
             {
                 var sub=Template.Source.SubChips[i];
                 var d=Template.Children[i];
                 children[i]=new SimChip(d.Source,sub.ID,sub.InternalData,Array.Empty<SimChip>())
-                    { Template=d, CreationIndex=i, ImageView=d.Source.ChipType==ChipType.Custom };
+                    { Template=d, CreationIndex=i, ImageView=ImageView && d.Source.ChipType==ChipType.Custom,
+                      SlotView=SlotView && d.Source.ChipType==ChipType.Custom };
             }
             SubChips=children;
             nextIndex=children.Length;
@@ -39,21 +41,22 @@ namespace DLS.Simulation
 		{
 			ClosedInputs ??= new uint[InputPins.Length];
 			for(int i=0;i<InputPins.Length;i++) ClosedInputs[i]=InputPins[i].State;
-			Template.Table.Apply(this,Simulator.Direct);
+			if(!Template.Table.Apply(this,Simulator.Direct)) Template.Slots.Execute(this,false);
 			for(int i=0;i<OutputPins.Length;i++)
 			{
 				var address=Template.Ports[Template.OutputDrivers[i]];
-				OutputPins[i].latestSourceParentChipID=address[0];
+				OutputPins[i].latestSourceParentChipID=Template.OutputDrivers[i]<InputPins.Length ? ID : address[0];
 				OutputPins[i].latestSourceID=address[1];
 			}
 		}
 		internal int Entry, Exit;
 		internal int LastReadAddress = -1;
 		internal long PulseDue = -1;
-		internal int CreationIndex;
+		internal int CreationIndex, SnapshotOrdinal;
 		int nextIndex;
 		public void Restart()
 		{
+			CallbackFailed = false;
 			numInputsReady = 0;
 			Region = null;
 			ClosedInputs = null;
@@ -196,7 +199,7 @@ namespace DLS.Simulation
 
 		internal void IndexView()
 		{
-			if (Closed) DefinitionCompiler.Expand(this);
+			if (Closed && !SlotView) DefinitionCompiler.Expand(this);
             EnsureViewChildren();
 			if (pinMap != null) return;
 			childMap = new Dictionary<int,SimChip>();
@@ -227,6 +230,8 @@ namespace DLS.Simulation
 
 		public (SimPin pin, SimChip chip) GetSimPinFromAddressWithChip(PinAddress address)
 		{
+			if (pinMap!=null && pinMap.TryGetValue((address.PinOwnerID,address.PinID),out var indexed))
+				return (indexed,indexed.parentChip==this ? null : indexed.parentChip);
 			foreach (SimChip s in SubChips)
 			{
 				if (s.ID == address.PinOwnerID)
@@ -256,11 +261,7 @@ namespace DLS.Simulation
 			throw new Exception("Failed to find pin with address: " + address.PinID + ", " + address.PinOwnerID);
 		}
 
-		public SimPin GetSimPinFromAddress(PinAddress address)
-		{
-			if (pinMap!=null && pinMap.TryGetValue((address.PinOwnerID,address.PinID),out var pin)) return pin;
-			return GetSimPinFromAddressWithChip(address).pin;
-		}
+		public SimPin GetSimPinFromAddress(PinAddress address) => GetSimPinFromAddressWithChip(address).pin;
 
 		public void RemoveSubChip(int id)
 		{

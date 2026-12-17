@@ -15,6 +15,7 @@ namespace DLS.Simulation
         internal int Depth=1;
         internal int[] OutputDrivers;
         internal LogicBlock.Recipe Recipe;
+        internal LutSlots Slots;
         internal int[] ViewOffsets;
         internal ProgramImage Image;
         internal LogicExtension Extension;
@@ -192,6 +193,129 @@ namespace DLS.Simulation
         }
     }
 
+    // Immutable offsets into the already verified definition image. Only
+    // non-binary inputs and UI projections evaluate the internal circuit.
+    // No SimChip, fanout array or reference to an instance lives in this plan.
+    internal sealed class LutSlots
+    {
+        readonly int[] source, offsets;
+        readonly int size;
+        readonly Definition def;
+
+        internal static LutSlots Create(Definition d)
+        {
+            if(!d.Interactive || !d.ViewSafe || d.Source.ChipType!=ChipType.Custom) return null;
+            foreach(var child in d.Children)
+            {
+                var kind=child.Source.ChipType;
+                if(kind==ChipType.Custom ? child.Slots==null :
+                   !(kind is ChipType.Nand or ChipType.TriStateBuffer ||
+                     kind is >= ChipType.Merge_1To4Bit and <= ChipType.Split_8To1Bit ||
+                     ChipTypeHelper.IsBusOriginType(kind))) return null;
+            }
+            return new LutSlots(d);
+        }
+
+        LutSlots(Definition d)
+        {
+            def=d;
+            source=new int[d.Ports.Length];
+            Array.Fill(source,-1);
+            foreach(var edge in d.Routes) source[edge[1]]=edge[0];
+            offsets=new int[d.Children.Length];
+            int at=d.Source.InputPins.Length+d.Source.OutputPins.Length;
+            int inner=0;
+            for(int i=0;i<offsets.Length;i++)
+            {
+                offsets[i]=at;
+                var child=d.Children[i];
+                at+=child.Source.InputPins.Length+child.Source.OutputPins.Length;
+                inner=Math.Max(inner,child.Slots?.size ?? 0);
+            }
+            // Siblings share scratch space, never their visible outputs.
+            size=checked(at+inner);
+        }
+
+        uint Read(Span<uint> values,int pin) => source[pin]<0 ? 0xffff0000u : values[source[pin]];
+
+        void Run(Span<uint> v)
+        {
+            foreach(int index in def.Order)
+            {
+                var child=def.Children[index];
+                var desc=child.Source;
+                int at=offsets[index],n=desc.InputPins.Length,m=desc.OutputPins.Length;
+                for(int j=0;j<n;j++) v[at+j]=Read(v,at+j);
+                var input=v.Slice(at,n);
+                var output=v.Slice(at+n,m);
+                if(child.Slots!=null)
+                {
+                    var inner=v.Slice(source.Length,child.Slots.size);
+                    input.CopyTo(inner);
+                    child.Slots.Run(inner);
+                    inner.Slice(n,m).CopyTo(output);
+                }
+                else Evaluate(desc.ChipType,input,output);
+            }
+            int first=def.Source.InputPins.Length;
+            for(int i=0;i<def.Source.OutputPins.Length;i++) v[first+i]=Read(v,first+i);
+        }
+
+        static void Evaluate(ChipType kind,Span<uint> input,Span<uint> output)
+        {
+            switch(kind)
+            {
+                case ChipType.Nand: output[0]=1u^(input[0]&input[1]&1u); break;
+                case ChipType.TriStateBuffer:
+                    output[0]=PinState.FirstBitHigh(input[1]) ? input[0] : 0xffff0000u;
+                    break;
+                case ChipType.Merge_4To8Bit:
+                    PinState.Set8BitFrom4BitSources(ref output[0],input[1],input[0]);
+                    break;
+                case ChipType.Split_8To4Bit:
+                    PinState.Set4BitFrom8BitSource(ref output[0],input[0],false);
+                    PinState.Set4BitFrom8BitSource(ref output[1],input[0],true);
+                    break;
+                case ChipType.Merge_1To4Bit:
+                case ChipType.Merge_1To8Bit:
+                    uint word=0;
+                    foreach(uint value in input) word=(word<<1)|(value & PinState.SingleBitMask);
+                    output[0]=word;
+                    break;
+                case ChipType.Split_4To1Bit:
+                case ChipType.Split_8To1Bit:
+                    for(int j=0;j<output.Length;j++)
+                        output[j]=(input[0]>>(output.Length-1-j)) & PinState.SingleBitMask;
+                    break;
+                default:
+                    if(!ChipTypeHelper.IsBusOriginType(kind)) throw new InvalidDataException("Unsupported LUT opcode");
+                    output[0]=input[0];
+                    break;
+            }
+        }
+
+        internal void Execute(SimChip node,bool project)
+        {
+            var values=node.SlotValues ??= new uint[size];
+            if(node.Closed) node.ClosedInputs.AsSpan().CopyTo(values);
+            else for(int i=0;i<node.InputPins.Length;i++) values[i]=node.InputPins[i].State;
+            Run(values);
+            if(!project)
+            {
+                for(int i=0;i<node.OutputPins.Length;i++) node.OutputPins[i].State=values[node.InputPins.Length+i];
+                return;
+            }
+            node.EnsureViewChildren();
+            foreach(var child in node.SubChips)
+            {
+                int at=offsets[child.CreationIndex];
+                foreach(var p in child.InputPins) p.State=values[at++];
+                foreach(var p in child.OutputPins) p.State=values[at++];
+            }
+            DefinitionCompiler.PublishOrigins(node);
+        }
+    }
+
     internal sealed class DefinitionCompiler
     {
         readonly ChipLibrary library;
@@ -281,7 +405,11 @@ namespace DLS.Simulation
                         }
                     }
                 }
-                if(def.BinarySafe && def.Table!=null)
+                def.ViewSafe=def.Pure && def.Extension==null && !d.HasDisplay() &&
+                    def.Children.All(c=>c.ViewSafe);
+                def.Slots=LutSlots.Create(def);
+                if((def.BinarySafe || def.Slots!=null) && def.Table!=null ||
+                   def.Interactive && def.Pure && def.Table==null && d.ChipType==ChipType.Custom && def.Children.Length>=8)
                 {
                     def.OutputDrivers=Enumerable.Repeat(-1,d.OutputPins.Length).ToArray();
                     foreach(var edge in def.Routes)
@@ -290,8 +418,6 @@ namespace DLS.Simulation
                         if((uint)index<def.OutputDrivers.Length) def.OutputDrivers[index]=edge[0];
                     }
                 }
-                def.ViewSafe=def.Pure && def.Extension==null && !d.HasDisplay() &&
-                    def.Children.All(c=>c.ViewSafe);
                 if (persist) known[d]=def;
                 return def;
             }
@@ -444,11 +570,19 @@ namespace DLS.Simulation
         // Only the deletion/relink path supplies an old tree. Consume unchanged
         // instances in place at a stopped batch boundary, retaining their queues,
         // memory, internal connections and ordering without spending RNG draws.
-        public static SimChip Instantiate(Definition def,int id,uint[] state,SimChip previous=null,SimulationRandom random=null,bool lazy=false,Action checkpoint=null)
+        public static SimChip Instantiate(Definition def,int id,uint[] state,SimChip previous=null,SimulationRandom random=null,bool lazy=false,Action checkpoint=null,bool directChildren=false)
         {
             var d=def.Source;
+            // A mixed parent still owns the external wires. Use the portable
+            // recipe only for islands that Emit would lower to one native op.
+            if(directChildren && id!=-1 && def.Table==null && def.Children.Length>=8 &&
+               def.OutputDrivers!=null && CanExecuteImage(def))
+                return new SimChip(d,id,state,Array.Empty<SimChip>(),random) { Template=def,ImageView=true };
+            if(lazy && directChildren && DirectImages && SlotTables && id!=-1 && def.Slots!=null &&
+               def.Table!=null && def.OutputDrivers.All(i=>i>=0))
+                return new SimChip(d,id,state,Array.Empty<SimChip>(),random) { Template=def,Closed=true,SlotView=true };
             // Closed LUT instances cannot contain state, conflicts or foreign effects.
-            if(lazy && id!=-1 && def.OutputDrivers!=null && def.Table.zPolicy=="data" &&
+            if(lazy && id!=-1 && def.OutputDrivers!=null && def.Table?.zPolicy=="data" &&
                 d.Displays is not { Length: >0 } && def.OutputDrivers.All(i=>i>=0))
                 return new SimChip(d,id,state,Array.Empty<SimChip>(),random) { Template=def,Closed=true };
             var children=def.Children.Length==0 ? Array.Empty<SimChip>() : new SimChip[def.Children.Length];
@@ -467,7 +601,7 @@ namespace DLS.Simulation
                 else
                 {
                     if(old?.Template!=null && !ChipDescription.NameMatch(old.Template.Source.Name,sub.Name)) old=null;
-                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData,old,random,lazy && !def.Pure,checkpoint);
+                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData,old,random,lazy && !def.Pure,checkpoint,directChildren && !def.Pure);
                 }
             }
             bool rom=d.ChipType==ChipType.Rom_256x16;
@@ -485,15 +619,19 @@ namespace DLS.Simulation
         {
             if(!c.Closed) return;
             var def=c.Template;
-            var children=new SimChip[def.Children.Length];
-            for(int i=0;i<children.Length;i++)
+            if(c.SlotView) Materialize(c);
+            else
             {
-                var sub=def.Source.SubChips[i];
-                children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData);
-                children[i].CreationIndex=i;
+                var children=new SimChip[def.Children.Length];
+                for(int i=0;i<children.Length;i++)
+                {
+                    var sub=def.Source.SubChips[i];
+                    children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData);
+                    children[i].CreationIndex=i;
+                }
+                c.SubChips=children;
+                Connect(def,c,children);
             }
-            c.SubChips=children;
-            Connect(def,c,children);
             c.Closed=false;
             if(c.ClosedInputs!=null)
             {
@@ -552,6 +690,7 @@ namespace DLS.Simulation
             return offset<0 ? node.OutputPins[~offset] : node.InputPins[offset];
         }
 
+        internal static bool SlotTables=Array.IndexOf(Environment.GetCommandLineArgs(),"-bindLutSlots")<0;
         internal static bool DirectImages=Array.IndexOf(Environment.GetCommandLineArgs(),"-bindImages")<0;
 #if SIM_TEST || UNITY_EDITOR
         internal static long InstanceBindings, RouteBindings;
@@ -568,7 +707,7 @@ namespace DLS.Simulation
             if(CanExecuteImage(d))
                 return new SimChip(d.Source,-1,null,Array.Empty<SimChip>(),random) { Template=d,ImageView=true };
             return Instantiate(d,-1,null,null,random,
-                Simulator.Model==PropagationModel.SimpleDLS && Simulator.UseTables,checkpoint);
+                Simulator.Model==PropagationModel.SimpleDLS && Simulator.UseTables,checkpoint,directChildren:true);
         }
 
         // UI source colours use the immediate wire owner. Read it from the
@@ -590,13 +729,21 @@ namespace DLS.Simulation
             }
         }
 
+        internal static void MaterializeImages(SimChip node)
+        {
+            if(node.SlotView && node.Closed) Expand(node);
+            else if(node.ImageView) Materialize(node);
+            else foreach(var child in node.SubChips) MaterializeImages(child);
+        }
+
         internal static void Materialize(SimChip node)
         {
-            if(!node.ImageView) return;
+            if(!node.ImageView && !node.SlotView) return;
             node.EnsureViewChildren();
             foreach(var child in node.SubChips) Materialize(child);
             Connect(node.Template,node,node.SubChips);
-            node.ImageView=false;
+            node.ImageView=node.SlotView=false;
+            node.SlotValues=null;
         }
 
         static void Connect(Definition def,SimChip c,SimChip[] children)
