@@ -84,6 +84,7 @@ namespace DLS.Simulation
 		public int numConnectedInputs;
 
 		public int numInputsReady;
+		internal int OrderPosition;
 		public SimPin[] OutputPins = Array.Empty<SimPin>();
 		public SimChip[] SubChips = Array.Empty<SimChip>();
 
@@ -196,6 +197,8 @@ namespace DLS.Simulation
 		
 		Dictionary<int, SimChip> childMap;
 		Dictionary<(int owner,int id), SimPin> pinMap;
+		internal SimPin IndexedPort(int id) =>
+			pinMap!=null && pinMap.TryGetValue((id,0),out var pin) && pin.parentChip==this ? pin : null;
 
 		internal void IndexView()
 		{
@@ -263,18 +266,83 @@ namespace DLS.Simulation
 
 		public SimPin GetSimPinFromAddress(PinAddress address) => GetSimPinFromAddressWithChip(address).pin;
 
+		// A consecutive run of structural commands already has an address
+		// index. Update that index immediately, publish the ordered array once.
+		List<SimChip> appended;
+		bool batchChildren, removedChildren;
+#if SIM_TEST || UNITY_EDITOR
+		internal int ChildPublications;
+		internal long PublishedChildSlots;
+#endif
+		internal bool BeginChildBatch()
+		{
+			if (pinMap == null || ImageView || Closed) return false;
+			batchChildren = true;
+			return true;
+		}
+
+		internal void PublishChildBatch()
+		{
+			batchChildren = false;
+			var result = new SimChip[childMap.Count];
+			int at = 0;
+			if (!removedChildren)
+			{
+				Array.Copy(SubChips, result, SubChips.Length);
+				at = SubChips.Length;
+			}
+			else
+			{
+				foreach (var child in SubChips)
+					if (childMap.TryGetValue(child.ID, out var live) && live == child) result[at++] = child;
+			}
+			if (appended != null)
+			{
+				foreach (var child in appended)
+					if (!removedChildren || childMap.TryGetValue(child.ID, out var live) && live == child)
+						result[at++] = child;
+				appended.Clear();
+			}
+			removedChildren = false;
+			SubChips = result;
+#if SIM_TEST || UNITY_EDITOR
+			ChildPublications++;
+			PublishedChildSlots+=SubChips.Length;
+#endif
+		}
+
 		public void RemoveSubChip(int id)
 		{
-			pinMap=null;
-			childMap=null;
-			SubChips = SubChips.Where(s => s.ID != id).ToArray();
+			SimChip removed;
+			if (batchChildren)
+			{
+				if (!childMap.TryGetValue(id, out removed)) return;
+				removedChildren = true;
+			}
+			else
+			{
+				int index=SubChips.Length-1;
+				while(index>=0 && SubChips[index].ID!=id) index--;
+				if(index<0) return;
+				removed=SubChips[index];
+				var kept=new SimChip[SubChips.Length-1];
+				Array.Copy(SubChips,kept,index);
+				Array.Copy(SubChips,index+1,kept,index,kept.Length-index);
+				SubChips=kept;
+#if SIM_TEST || UNITY_EDITOR
+				ChildPublications++;
+				PublishedChildSlots+=SubChips.Length;
+#endif
+			}
+			if(pinMap==null) return;
+			childMap.Remove(id);
+			foreach(var p in removed.InputPins) pinMap.Remove((id,p.ID));
+			foreach(var p in removed.OutputPins) pinMap.Remove((id,p.ID));
 		}
 
 
 		public void AddPin(SimPin pin, bool isInput)
 		{
-			pinMap=null;
-			childMap=null;
 			if (isInput)
 			{
 				Array.Resize(ref InputPins, InputPins.Length + 1);
@@ -285,25 +353,45 @@ namespace DLS.Simulation
 				Array.Resize(ref OutputPins, OutputPins.Length + 1);
 				OutputPins[^1] = pin;
 			}
+			// A root port has its own address. Preserve the child and pin
+			// lookups for subsequent wire edits, including this same batch.
+			if(pinMap!=null && !pinMap.TryAdd((pin.ID,0),pin))
+			{
+				// Ambiguous legacy address. Keep the original lookup order.
+				pinMap=null;
+				childMap=null;
+			}
 		}
 
 		static SimPin CreateSimPinFromDescription(PinDescription desc, bool isInput, SimChip parent) => new(desc.ID, isInput, parent, (int)desc.BitCount);
 
 		public void RemovePin(int removePinID)
 		{
-			pinMap=null;
-			childMap=null;
 			InputPins = InputPins.Where(p => p.ID != removePinID).ToArray();
 			OutputPins = OutputPins.Where(p => p.ID != removePinID).ToArray();
+			if(IndexedPort(removePinID)!=null) pinMap.Remove((removePinID,0));
 		}
 
 		public void AddSubChip(SimChip subChip)
 		{
-			pinMap=null;
-			childMap=null;
-			Array.Resize(ref SubChips, SubChips.Length + 1);
+			if(pinMap!=null)
+			{
+				childMap.Add(subChip.ID,subChip);
+				foreach(var p in subChip.InputPins) pinMap[(subChip.ID,p.ID)]=p;
+				foreach(var p in subChip.OutputPins) pinMap[(subChip.ID,p.ID)]=p;
+			}
 			subChip.CreationIndex = nextIndex++;
+			if (batchChildren)
+			{
+				(appended ??= new List<SimChip>()).Add(subChip);
+				return;
+			}
+			Array.Resize(ref SubChips, SubChips.Length + 1);
 			SubChips[^1] = subChip;
+#if SIM_TEST || UNITY_EDITOR
+			ChildPublications++;
+			PublishedChildSlots+=SubChips.Length;
+#endif
 		}
 
 		public void AddConnection(PinAddress sourcePinAddress, PinAddress targetPinAddress)

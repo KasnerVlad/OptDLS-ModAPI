@@ -1,6 +1,16 @@
 using UnityEditor;
 using UnityEditor.Build.Reporting;
 using System;
+using System.Text.RegularExpressions;
+
+// Rider can emit two projects with the same display name for the editor
+// and the player. MSBuild rejects that solution before compiling any code.
+internal sealed class SimulationSolutionNames : AssetPostprocessor
+{
+    static string OnGeneratedSlnSolution(string path, string content) =>
+        Regex.Replace(content, @"(?m)^(Project\(""[^""]+""\) = "")([^""]+)("", ""\2\.Player\.csproj"", )",
+            "$1$2.Player$3");
+}
 
 public static class SimulationBuild
 {

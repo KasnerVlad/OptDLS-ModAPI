@@ -61,6 +61,11 @@ namespace DLS.Game
 		int synchronousRequests;
 		bool runningBatch;
 		bool publicationRequested;
+		static readonly bool BackgroundEdits = Array.IndexOf(Environment.GetCommandLineArgs(),"-syncEdits")<0;
+#if SIM_TEST || UNITY_EDITOR
+		internal Action EditBarrier;
+		internal int MergedEditBatches;
+#endif
 		ulong pendingKeys;
 		public long CompletedTick { get; private set; }
 
@@ -188,7 +193,7 @@ namespace DLS.Game
 
 			inputPins = editModeChip.GetInputPins();
 			if (IsOpening) RefreshOpening();
-			if (runningBatch || IsOpening)
+			if (runningBatch || IsOpening || BackgroundEdits && simThreadActive && Simulator.PendingEdits)
 			{
 				publicationRequested = true;
 				// Give interactive pins immediate visual feedback even when the
@@ -242,6 +247,7 @@ namespace DLS.Game
 		public void EnterViewMode(SubChipInstance subchip)
 		{
 			Synchronize();
+			Simulator.ApplyModifications();
 			if (chipLibrary.TryGetChipDescription(subchip.Description.Name, out ChipDescription description))
 			{
 				DevChipInstance viewChip = DevChipInstance.LoadFromDescriptionTest(description, chipLibrary).devChip;
@@ -304,6 +310,8 @@ namespace DLS.Game
 
 		public void SaveFromDescription(ChipDescription saveChipDescription, SaveMode saveMode = SaveMode.Normal)
 		{
+			// Do not invalidate definitions while the worker is instantiating them.
+			Synchronize();
 			// If this chip hasn't been saved before, it can't have been used anyway so no need to update anything
 			// (same thing if saving a new version of it)
 			if (ViewedChip.LastSavedDescription != null && saveMode != SaveMode.SaveAs)
@@ -419,6 +427,7 @@ namespace DLS.Game
 		public void NotifyKeyChipBindingChanged(SubChipInstance keyChip, char newKey)
 		{
 			Synchronize();
+			Simulator.ApplyModifications();
 			SimChip simChip = rootSimChip?.GetSubChipFromID(keyChip.ID);
 			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, new uint[] { newKey });
 			keyChip.SetKeyChipActivationChar(newKey);
@@ -428,6 +437,7 @@ namespace DLS.Game
 		public void NotifyPulseWidthChanged(SubChipInstance chip, uint widthNew)
 		{
 			Synchronize();
+			Simulator.ApplyModifications();
 			SimChip simChip = rootSimChip?.GetSubChipFromID(chip.ID);
 			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, new[] { widthNew });
 			chip.InternalData[0] = widthNew;
@@ -437,6 +447,7 @@ namespace DLS.Game
 		public void NotifyRomContentsEdited(SubChipInstance romChip)
 		{
 			Synchronize();
+			Simulator.ApplyModifications();
 			SimChip simChip = rootSimChip?.GetSubChipFromID(romChip.ID);
 			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, (uint[])romChip.InternalData.Clone());
 		}
@@ -444,6 +455,7 @@ namespace DLS.Game
 		public void NotifyLEDColourChanged(SubChipInstance ledChip, uint colIndex)
 		{
 			Synchronize();
+			Simulator.ApplyModifications();
 			SimChip simChip = rootSimChip?.GetSubChipFromID(ledChip.ID);
 			if (editModeChip.ForwardEdit()) Simulator.Configure(simChip, new[] { colIndex });
 			ledChip.InternalData[0] = colIndex;
@@ -452,10 +464,8 @@ namespace DLS.Game
 		public void DeleteChip(string chipToDeleteName)
 		{
 			Synchronize();
-			// If the current chip only contains the deleted chip directly as a subchip, it will be removed from the sim and everything is fine.
-			// However, if it is contained indirectly somewhere within one of the chip's subchips (or their subchips, etc), then it's a bit tricky (and
-			// potentially expensive for large chips) to hunt down all references within the simulation and remove them. So, for now at least, simply
-			// restart the simulation in this case (this is not ideal though, since state of latches etc will be lost)
+			// Direct instances have editor commands. Indirect instances must
+			// be relinked after their parent definitions have been saved.
 			bool simReloadRequired = ChipContainsSubchipIndirectly(ViewedChip, chipToDeleteName);
 
 			if (ChipContainsSubChipDirectly(ViewedChip, chipToDeleteName))
@@ -495,47 +505,13 @@ namespace DLS.Game
 		// Test if chip's subchips (or any of their subchips, etc...) contain the target subchip
 		bool ChipContainsSubchipIndirectly(DevChipInstance devChip, string targetSubchip)
 		{
-			HashSet<string> visited = new(ChipDescription.NameComparer);
-
-			foreach (IMoveable element in devChip.Elements)
-			{
-				if (element is SubChipInstance subchip && visited.Add(subchip.Description.Name))
-				{
-					if (ChipContainsSubchipDirectlyOrIndirectly(chipLibrary.GetChipDescription(subchip.Description.Name), targetSubchip))
-					{
-						return true;
-					}
-				}
-			}
-
-			return false;
-		}
-
-		// Test if chip (or any of its subchips, or the subchips' subchips, etc...) contain the target subchip
-		bool ChipContainsSubchipDirectlyOrIndirectly(ChipDescription descRoot, string targetSubchip)
-		{
-			HashSet<string> visited = new(ChipDescription.NameComparer);
-			bool found = false;
-			SearchRecursive(descRoot);
-			return found;
-
-			void SearchRecursive(ChipDescription desc)
-			{
-				foreach (SubChipDescription sub in desc.SubChips)
-				{
-					if (found || ChipDescription.NameMatch(sub.Name, targetSubchip))
-					{
-						found = true;
-						return;
-					}
-
-					ChipDescription subDescFull = chipLibrary.GetChipDescription(sub.Name);
-					if (visited.Add(subDescFull.Name)) // Hasn't visited before
-					{
-						SearchRecursive(subDescFull);
-					}
-				}
-			}
+			var ancestors = new HashSet<string>(ChipDescription.NameComparer);
+			var pending = new Queue<string>();
+			pending.Enqueue(targetSubchip);
+			while (pending.Count != 0)
+				foreach (var parent in chipLibrary.GetDirectParentChips(pending.Dequeue()))
+					if (ancestors.Add(parent.Name)) pending.Enqueue(parent.Name);
+			return devChip.GetSubchips().Any(child => ancestors.Contains(child.Description.Name));
 		}
 
 		bool ChipContainsSubChipDirectly(DevChipInstance chip, string targetName)
@@ -551,6 +527,22 @@ namespace DLS.Game
 			return false;
 		}
 
+		// A port belongs to one definition, direction and ID. Pin IDs alone
+		// are not unique across the chips on a board.
+		internal static HashSet<(int pin,bool source)> ChangedPorts(ChipDescription before,ChipDescription after)
+		{
+			var changed=new HashSet<(int,bool)>();
+			void Compare(PinDescription[] previous,PinDescription[] replacement,bool source)
+			{
+				var compatible=new HashSet<(int,PinBitCount)>(replacement.Select(p=>(p.ID,p.BitCount)));
+				foreach(var pin in previous)
+					if(!compatible.Contains((pin.ID,pin.BitCount))) changed.Add((pin.ID,source));
+			}
+			Compare(before.InputPins,after.InputPins,false);
+			Compare(before.OutputPins,after.OutputPins,true);
+			return changed;
+		}
+
 		// Must be called prior to library being updated with the change
 		// If deleting, new description can be left null
 		void UpdateAndSaveAffectedChips(ChipDescription root_desc, ChipDescription root_descNew, bool willDelete)
@@ -564,12 +556,8 @@ namespace DLS.Game
 			ChipDescription[] affectedChips = chipLibrary.GetDirectParentChips(root_desc.Name);
 			bool willRename = !willDelete && !ChipDescription.NameMatch(root_desc.Name, root_descNew.Name);
 
-			HashSet<int> newDesc_AllDevPinIDs = new();
-			if (!willDelete)
-			{
-				foreach (PinDescription p in root_descNew.InputPins) newDesc_AllDevPinIDs.Add(p.ID);
-				foreach (PinDescription p in root_descNew.OutputPins) newDesc_AllDevPinIDs.Add(p.ID);
-			}
+			var changed = willDelete ? null : ChangedPorts(root_desc,root_descNew);
+			if (!willDelete && !willRename && changed.Count==0) return;
 
 			foreach (ChipDescription desc in affectedChips)
 			{
@@ -586,16 +574,8 @@ namespace DLS.Game
 				}
 				else
 				{
-					// Detect deleted dev pins, and remove any connections to the corresponding subchip pins in the affected chip
-					foreach (PinDescription p in root_desc.InputPins)
-					{
-						if (!newDesc_AllDevPinIDs.Contains(p.ID)) anyChanges |= devChip.DeleteWiresAttachedToPinOfSubChip(p.ID);
-					}
-
-					foreach (PinDescription p in root_desc.OutputPins)
-					{
-						if (!newDesc_AllDevPinIDs.Contains(p.ID)) anyChanges |= devChip.DeleteWiresAttachedToPinOfSubChip(p.ID);
-					}
+					var ids=new HashSet<int>(chipLibrary.GetChildIds(desc,root_desc.Name));
+					anyChanges |= devChip.RemoveIncompatibleWires(ids,changed,root_descNew);
 				}
 
 				if (anyChanges)
@@ -663,6 +643,45 @@ namespace DLS.Game
 			Simulator.Reset();
 		}
 
+		// Only the worker owns the simulation graph outside the boundary.
+		// Rendering keeps the last published view. Synchronous readers wait
+		// for runningBatch just as they do during a simulation tick.
+		bool ApplyPendingEdits()
+		{
+			if (!Simulator.PendingEdits) return true;
+			if (!BackgroundEdits || IsOpening)
+			{
+				Simulator.ApplyModifications();
+				return true;
+			}
+			var owner=editModeChip;
+			long version=owner.EditVersion;
+			int count=Simulator.PendingEditCount;
+			publicationRequested=true;
+			runningBatch=true;
+			Monitor.Exit(Boundary);
+			try
+			{
+#if SIM_TEST || UNITY_EDITOR
+				EditBarrier?.Invoke();
+#endif
+				Simulator.ApplyModifications(count);
+			}
+			finally
+			{
+				Monitor.Enter(Boundary);
+				runningBatch=false;
+				Monitor.PulseAll(Boundary);
+			}
+			if (!simThreadActive) return false;
+			if (owner==editModeChip && version==owner.EditVersion && !Simulator.PendingEdits) return true;
+#if SIM_TEST || UNITY_EDITOR
+			MergedEditBatches++;
+#endif
+			// Finish the newer delta before publishing or advancing time.
+			return false;
+		}
+
 		void SimThread()
 		{
 			var timer = Stopwatch.StartNew();
@@ -676,7 +695,7 @@ namespace DLS.Game
 					if (!simThreadActive) return;
 					try
 					{
-						Simulator.ApplyModifications();
+						if (!ApplyPendingEdits()) continue;
 						if (IsOpening)
 						{
 							if (opening == null || !opening.Current(this) || opening.Failed) Monitor.Wait(Boundary);
@@ -714,6 +733,7 @@ namespace DLS.Game
 						if (single) { count = 1; if (recording) journal.Record("single", 1); }
 						if (count == 0)
 						{
+							if (publicationRequested) PublishView();
 							stats.Add(now, 0, 0);
 							Simulator.UpdateInPausedState();
 							Monitor.Wait(Boundary, budget.WaitMs);
@@ -739,7 +759,7 @@ namespace DLS.Game
 						if (single) simPausedSingleStepCounter++;
 						else { simPausedSingleStepCounter = 0; budget.Complete(completed); }
 						stats.Add(now, completed, timer.Elapsed.TotalSeconds-now);
-						if (publicationRequested) PublishView();
+						if (publicationRequested && !Simulator.PendingEdits) PublishView();
 					}
 					catch (Exception e)
 					{

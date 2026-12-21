@@ -26,6 +26,16 @@ namespace DLS.Simulation
 		static SimChip[] stack;
 		static int[] remaining;
 		internal static void RestoreViews() => Plan?.RestoreViews();
+		internal static bool TryRelink(SimChip root, Definition updated)
+		{
+			if (!IsPrepared(root) || Plan == null || !Plan.TryRelink(updated)) return false;
+			if (Plan.RelinkedWires != 0 || Plan.RelinkedRemovals != 0)
+			{
+				needsOrderPass = true;
+				Revision++;
+			}
+			return true;
+		}
 		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
 		internal static bool IsPrepared(SimChip root) => root==prevRootSimChip && !dirty && Model==activeModel && Pack==packed;
 		internal static bool Prepare(SimChip root,EventPlan prepared=null,int preparedDepth=0)
@@ -82,7 +92,7 @@ namespace DLS.Simulation
 			long start = Stopwatch.GetTimestamp();
 			int done = 0;
 			if(inputs==null && count>1 && !needsOrderPass && !ForceFull && !DenseReference &&
-			   IsPrepared(root) && Plan?.Mixed!=null && audio.Idle && simulationFrame<long.MaxValue)
+			   IsPrepared(root) && audio.Idle && simulationFrame<long.MaxValue && Plan?.PrepareMixedBatch()==true)
 			{
 				int limit=(int)Math.Min(Math.Min(count,256),long.MaxValue-simulationFrame);
 				audioState=audio;
@@ -217,8 +227,11 @@ namespace DLS.Simulation
 			else if (Model == PropagationModel.Snapshot || rootSimChip.ImageView) Plan.Tick(frozen);
 			else if (DenseReference || needsOrderPass || canDynamicReorderThisFrame && Plan.OrderedExtension)
 			{
-				bool reordered = StepOrdered(rootSimChip,needsOrderPass);
-				Plan?.AfterOrderPass(reordered);
+				if (DenseReference || !needsOrderPass || !Plan.TryStableWireTick())
+				{
+					bool reordered = StepOrdered(rootSimChip,needsOrderPass);
+					Plan?.AfterOrderPass(reordered);
+				}
 			}
 			else Plan.Tick(frozen);
 			needsOrderPass=false;
@@ -252,6 +265,9 @@ namespace DLS.Simulation
 		static bool StepOrdered(SimChip root,bool reorder)
 		{
 			bool changed = false;
+			EventPlan.ReadyChildren index=null;
+			int budget=root.SubChips.Length*2;
+			bool track=reorder && root.SubChips.Length>=256 && Plan!=null && Plan.CanIndexOrder(root);
 			int top=0;
 			stack[0]=root;
 			remaining[0]=root.SubChips.Length;
@@ -268,7 +284,20 @@ namespace DLS.Simulation
 				var children=chip.SubChips;
 				int i=--remaining[top];
 				int pick=i;
-				if (reorder) pick=ChooseNextSubChip(children,i+1);
+				if (reorder)
+				{
+					if (top==0 && track && budget<=0)
+					{
+						if (index==null) index=Plan.IndexOrder(children,i+1);
+						else index.UpdateTargets(children,i+1);
+						pick=index.Select(children,i);
+					}
+					else
+					{
+						pick=ChooseNextSubChip(children,i+1,out int probes);
+						if (top==0) budget-=probes;
+					}
+				}
 				else if (canDynamicReorderThisFrame && i>0 && !children[i].Sim_IsReady() && RandomBool() &&
 					!ChipTypeHelper.IsBusOriginType(children[i-1].ChipType)) pick=i-1;
 				if (pick!=i)
@@ -315,7 +344,7 @@ namespace DLS.Simulation
 			finally { stack=savedStack; remaining=savedRemaining; }
 		}
 
-		static int ChooseNextSubChip(SimChip[] subChips, int num)
+		static int ChooseNextSubChip(SimChip[] subChips, int num, out int probes)
 		{
 			bool noSubChipsReady = true;
 			bool isNonBusChipRemaining = false;
@@ -334,6 +363,8 @@ namespace DLS.Simulation
 
 				isNonBusChipRemaining |= !ChipTypeHelper.IsBusOriginType(subChip.ChipType);
 			}
+
+			probes=noSubChipsReady ? num : nextSubChipIndex+1;
 
 			// Step 4) if no sub chip is ready to be processed, pick one at random (but save buses for last)
 			if (noSubChipsReady)
@@ -721,7 +752,7 @@ namespace DLS.Simulation
 				chipDesc = desc,
 				lib = chipLibrary,
 				subChipID = subChipID,
-				subChipInternalData = subChipInternalData
+				subChipInternalData = (uint[])subChipInternalData?.Clone()
 			};
 			modificationQueue.Enqueue(command);
 		}
@@ -768,88 +799,118 @@ namespace DLS.Simulation
 				modifyTarget = chip, subChipInternalData = data });
 		}
 
-		public static void ApplyModifications()
+		internal static bool GroupEdits=Array.IndexOf(Environment.GetCommandLineArgs(),"-separateChildEdits")<0;
+		static bool ChangesChildren(SimModifyCommand command) =>
+			command.type is SimModifyCommand.ModificationType.AddSubchip or SimModifyCommand.ModificationType.RemoveSubChip;
+
+		internal static bool PendingEdits => !modificationQueue.IsEmpty;
+		internal static int PendingEditCount => modificationQueue.Count;
+		public static void ApplyModifications() => ApplyModifications(int.MaxValue);
+
+		// A worker takes the prefix captured under Project.Boundary. New
+		// commands may be arriving from an unfinished UI frame behind it.
+		internal static void ApplyModifications(int remaining)
 		{
-			while (modificationQueue.Count > 0)
+			if (remaining<=0 || !modificationQueue.TryDequeue(out var cmd)) return;
+			SimChip batch = null;
+			try
 			{
-				if (modificationQueue.TryDequeue(out SimModifyCommand cmd))
+				do
 				{
-					Revision++;
-                    if(cmd.modifyTarget.ImageView)
+					if (batch != null && (batch != cmd.modifyTarget || !ChangesChildren(cmd)))
+					{
+						batch.PublishChildBatch();
+						batch = null;
+					}
+					if (remaining>1 && GroupEdits && batch == null && ChangesChildren(cmd) && IsPrepared(cmd.modifyTarget) &&
+					    modificationQueue.TryPeek(out var following) && following.modifyTarget == cmd.modifyTarget &&
+					    ChangesChildren(following) && cmd.modifyTarget.BeginChildBatch())
+						batch = cmd.modifyTarget;
+					ApplyModification(cmd);
+				} while (--remaining>0 && modificationQueue.TryDequeue(out cmd));
+			}
+			finally
+			{
+				batch?.PublishChildBatch();
+				Revision++;
+			}
+		}
+
+		static void ApplyModification(SimModifyCommand cmd)
+		{
+            if(cmd.modifyTarget.ImageView)
+            {
+                if(prevRootSimChip==cmd.modifyTarget) Plan?.RestoreViews();
+                DefinitionCompiler.Materialize(cmd.modifyTarget);
+            }
+			if (cmd.type == SimModifyCommand.ModificationType.Configure)
+			{
+				cmd.modifyTarget.UpdateInternalState(cmd.subChipInternalData);
+				Plan?.Refresh();
+				return;
+			}
+			needsOrderPass = true;
+			if(cmd.type is SimModifyCommand.ModificationType.AddPin or SimModifyCommand.ModificationType.RemovePin &&
+			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
+			   Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID))
+			{
+				external=null;
+				cmd.modifyTarget.Template=null;
+				cmd.modifyTarget.Region=null;
+				return;
+			}
+			if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
+			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
+			   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,
+			       cmd.type==SimModifyCommand.ModificationType.AddConnection))
+			{
+				cmd.modifyTarget.Template=null;
+				cmd.modifyTarget.Region=null;
+				return;
+			}
+			if(cmd.type is SimModifyCommand.ModificationType.AddSubchip or SimModifyCommand.ModificationType.RemoveSubChip)
+			{
+				var added=cmd.type==SimModifyCommand.ModificationType.AddSubchip
+					? BuildSimChip(cmd.chipDesc,cmd.lib,cmd.subChipID,cmd.subChipInternalData) : null;
+				bool local=IsPrepared(cmd.modifyTarget) && Plan!=null &&
+					Plan.TrySection(cmd.modifyTarget,added,cmd.removeSubChipID);
+                if(local && added!=null && Model==PropagationModel.SimpleDLS)
+                {
+                    int depth=1+Depth(added);
+                    if(stack.Length<depth)
                     {
-                        if(prevRootSimChip==cmd.modifyTarget) Plan?.RestoreViews();
-                        DefinitionCompiler.Materialize(cmd.modifyTarget);
+                        stack=new SimChip[depth];
+                        remaining=new int[depth];
                     }
-					if (cmd.type == SimModifyCommand.ModificationType.Configure)
-					{
-						cmd.modifyTarget.UpdateInternalState(cmd.subChipInternalData);
-						Plan?.Refresh();
-						continue;
-					}
-					needsOrderPass = true;
-					if(cmd.type is SimModifyCommand.ModificationType.AddPin or SimModifyCommand.ModificationType.RemovePin &&
-					   IsPrepared(cmd.modifyTarget) && Plan!=null &&
-					   Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID))
-					{
-						external=null;
-						cmd.modifyTarget.Template=null;
-						cmd.modifyTarget.Region=null;
-						continue;
-					}
-					if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
-					   IsPrepared(cmd.modifyTarget) && Plan!=null &&
-					   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,
-					       cmd.type==SimModifyCommand.ModificationType.AddConnection))
-					{
-						cmd.modifyTarget.Template=null;
-						cmd.modifyTarget.Region=null;
-						continue;
-					}
-					if(cmd.type is SimModifyCommand.ModificationType.AddSubchip or SimModifyCommand.ModificationType.RemoveSubChip)
-					{
-						var added=cmd.type==SimModifyCommand.ModificationType.AddSubchip
-							? BuildSimChip(cmd.chipDesc,cmd.lib,cmd.subChipID,cmd.subChipInternalData) : null;
-						bool local=IsPrepared(cmd.modifyTarget) && Plan!=null &&
-							Plan.TrySection(cmd.modifyTarget,added,cmd.removeSubChipID);
-                        if(local && added!=null && Model==PropagationModel.SimpleDLS)
-                        {
-                            int depth=1+Depth(added);
-                            if(stack.Length<depth)
-                            {
-                                stack=new SimChip[depth];
-                                remaining=new int[depth];
-                            }
-                        }
-						cmd.modifyTarget.Template=null;
-						cmd.modifyTarget.Region=null;
-						if(!local)
-						{
-							dirty=true;
-							if(added!=null) cmd.modifyTarget.AddSubChip(added);
-							else cmd.modifyTarget.RemoveSubChip(cmd.removeSubChipID);
-						}
-						continue;
-					}
+                }
+				cmd.modifyTarget.Template=null;
+				cmd.modifyTarget.Region=null;
+				if(!local)
+				{
 					dirty=true;
-					cmd.modifyTarget.Template = null;
-					cmd.modifyTarget.Region = null;
-					if (cmd.type == SimModifyCommand.ModificationType.AddConnection)
-					{
-						cmd.modifyTarget.AddConnection(cmd.sourcePinAddress, cmd.targetPinAddress);
-					}
-					else if (cmd.type == SimModifyCommand.ModificationType.RemoveConnection)
-					{
-						cmd.modifyTarget.RemoveConnection(cmd.sourcePinAddress, cmd.targetPinAddress); //
-					}
-					else if (cmd.type == SimModifyCommand.ModificationType.AddPin)
-					{
-						cmd.modifyTarget.AddPin(cmd.simPinToAdd, cmd.pinIsInputPin);
-					}
-					else if (cmd.type == SimModifyCommand.ModificationType.RemovePin)
-					{
-						cmd.modifyTarget.RemovePin(cmd.removePinID);
-					}
+					if(added!=null) cmd.modifyTarget.AddSubChip(added);
+					else cmd.modifyTarget.RemoveSubChip(cmd.removeSubChipID);
 				}
+				return;
+			}
+			dirty=true;
+			cmd.modifyTarget.Template = null;
+			cmd.modifyTarget.Region = null;
+			if (cmd.type == SimModifyCommand.ModificationType.AddConnection)
+			{
+				cmd.modifyTarget.AddConnection(cmd.sourcePinAddress, cmd.targetPinAddress);
+			}
+			else if (cmd.type == SimModifyCommand.ModificationType.RemoveConnection)
+			{
+				cmd.modifyTarget.RemoveConnection(cmd.sourcePinAddress, cmd.targetPinAddress); //
+			}
+			else if (cmd.type == SimModifyCommand.ModificationType.AddPin)
+			{
+				cmd.modifyTarget.AddPin(cmd.simPinToAdd, cmd.pinIsInputPin);
+			}
+			else if (cmd.type == SimModifyCommand.ModificationType.RemovePin)
+			{
+				cmd.modifyTarget.RemovePin(cmd.removePinID);
 			}
 		}
 

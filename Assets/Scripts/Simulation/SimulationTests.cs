@@ -72,6 +72,19 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            int coldOrder=Array.IndexOf(args,"-coldOrder145");
+            if(coldOrder>=0)
+            {
+                VerifyColdOrder145(int.Parse(args[coldOrder+1]));
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-verifyEdits145"))
+            {
+                VerifyEditGroups145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-verify145"))
             {
                 Verify145();

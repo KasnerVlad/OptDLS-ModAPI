@@ -9,6 +9,7 @@ namespace DLS.Kernel
         struct Entry
         {
             internal int Rank;
+            internal uint Generation;
             internal long Tick;
             internal bool Before(Entry other) => Tick<other.Tick || Tick==other.Tick && Rank<other.Rank;
         }
@@ -31,6 +32,34 @@ namespace DLS.Kernel
             while(count>0) position[heap[count--].Rank]=0;
         }
 
+        // Growth preserves heap order. Rebuild the reverse index only for
+        // scheduled owners, including entries with equal deadlines.
+        public void CopyActiveTo(Calendar larger)
+        {
+            if(larger.count!=0 || larger.position.Length<position.Length)
+                throw new ArgumentException("Expected an empty calendar with sufficient capacity");
+            for(int i=1;i<=count;i++) larger.Place(i,heap[i]);
+            larger.count=count;
+        }
+
+        // SimpleDLS closes a single gap with its last child. The old entry
+        // must disappear even when the editor immediately reuses its ID.
+        public void RemoveAndMoveLast(int removed,int last)
+        {
+            if(count==0) return;
+            int source=position[last];
+            if(removed==last || source==0)
+            {
+                Schedule(removed,-1);
+                return;
+            }
+            var moved=heap[source];
+            Schedule(last,-1);
+            Schedule(removed,moved.Tick,moved.Generation);
+        }
+
+        public int Count => count;
+
         void Place(int i,Entry entry)
         {
             heap[i]=entry;
@@ -43,7 +72,9 @@ namespace DLS.Kernel
             return i==0 ? -1 : heap[i].Tick;
         }
 
-        public void Schedule(int rank,long tick)
+        public void Schedule(int rank,long tick) => Schedule(rank,tick,0);
+
+        public void Schedule(int rank,long tick,uint generation)
         {
             int i=position[rank];
             Entry item;
@@ -57,8 +88,8 @@ namespace DLS.Kernel
             else
             {
                 if(i==0) i=++count;
-                else if(heap[i].Tick==tick) return;
-                item=new Entry { Rank=rank,Tick=tick };
+                else if(heap[i].Tick==tick && heap[i].Generation==generation) return;
+                item=new Entry { Rank=rank,Tick=tick,Generation=generation };
             }
             while(i>1 && item.Before(heap[i/2]))
             {
@@ -76,12 +107,18 @@ namespace DLS.Kernel
             Place(i,item);
         }
 
-        public void Wake(long tick,Tree64 current,int[] ranks=null)
+        public void Wake(long tick,Tree64 current,int[] ranks=null) => Wake(tick,current,ranks,null);
+
+        // A removed section may be replaced under the same editor ID. A
+        // deadline from its old incarnation must never wake the new owner.
+        public void Wake(long tick,Tree64 current,int[] ranks,uint[] generations)
         {
             while(count>0 && heap[1].Tick<=tick)
             {
-                int rank=heap[1].Rank;
+                var entry=heap[1];
+                int rank=entry.Rank;
                 Schedule(rank,-1);
+                if(generations!=null && generations[rank]!=entry.Generation) continue;
                 current.Mark(ranks==null ? rank : ranks[rank]);
             }
         }

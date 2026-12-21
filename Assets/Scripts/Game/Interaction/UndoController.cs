@@ -110,6 +110,24 @@ namespace DLS.Game
 			RecordAddOrDeleteElements(addedElements, false, hasWires);
 		}
 
+		// A bus is a pair of elements. Its two ends must be edited together.
+		public bool ReplaceSubChip(SubChipInstance original, SubChipInstance replacement)
+		{
+			if (original == null || replacement == null || original.ID != replacement.ID ||
+			    original.IsBus || replacement.IsBus || !devChip.Elements.Contains(original) ||
+			    !devChip.CanAddSubchip(replacement.Description.Name)) return false;
+
+			var action = new ReplaceAction
+			{
+				before = DescriptionCreator.CreateSubChipDescription(original),
+				after = DescriptionCreator.CreateSubChipDescription(replacement)
+			};
+			Project.ActiveProject.controller.CancelEverything();
+			action.Apply(devChip, original, replacement, false);
+			RecordUndoAction(action);
+			return true;
+		}
+
 		void RecordAddOrDeleteElements(List<IMoveable> elements, bool delete, bool hasWires)
 		{
 			List<SubChipInstance> subchips = elements.OfType<SubChipInstance>().ToList();
@@ -186,6 +204,10 @@ namespace DLS.Game
 				if (action is MoveUndoAction move)
 				{
 					move.Trigger(undo, devChip);
+				}
+				else if (action is ReplaceAction replace)
+				{
+					replace.Trigger(undo, devChip);
 				}
 				else if (action is ElementExistenceAction elementExistence)
 				{
@@ -278,6 +300,41 @@ namespace DLS.Game
 					if (createFlags[i]) devChip.AddWire(res.loadedWire, false, i);
 					else devChip.Wires[i] = res.loadedWire;
 				}
+			}
+		}
+
+		class ReplaceAction : UndoAction
+		{
+			public SubChipDescription before, after;
+			FullWireState removed;
+
+			public void Trigger(bool undo, DevChipInstance devChip)
+			{
+				var target = undo ? before : after;
+				var definition = Project.ActiveProject.chipLibrary.GetChipDescription(target.Name);
+				var current = devChip.GetSubchips().Single(c => c.ID == target.ID);
+				Apply(devChip, current, new SubChipInstance(definition, target), undo);
+			}
+
+			public void Apply(DevChipInstance devChip, SubChipInstance old, SubChipInstance replacement, bool undo)
+			{
+				var attached = new List<(WireInstance wire, PinInstance source, PinInstance target)>();
+				var incompatible = new HashSet<WireInstance>();
+				var ports = replacement.AllPins.ToDictionary(p => (p.IsSourcePin, p.Address.PinID, p.bitCount));
+				PinInstance Map(PinInstance pin) => pin.parent != old ? pin :
+					ports.GetValueOrDefault((pin.IsSourcePin, pin.Address.PinID, pin.bitCount));
+				foreach (var wire in devChip.Wires)
+				{
+					if (wire.SourcePin.parent != old && wire.TargetPin.parent != old) continue;
+					var source = Map(wire.SourcePin);
+					var target = Map(wire.TargetPin);
+					attached.Add((wire, source, target));
+					if (source == null || target == null) incompatible.Add(wire);
+				}
+				// Deleting a wire can change the geometry of dependent branches.
+				if (!undo && incompatible.Count != 0) removed = CreateFullWireState(devChip, incompatible);
+				devChip.ReplaceChild(old, replacement, attached, incompatible);
+				if (undo) removed?.Restore(devChip);
 			}
 		}
 

@@ -77,7 +77,7 @@ namespace DLS.Simulation
             randomBuses=0;
             buses=Array.Empty<Bus>();
             required=recurrent;
-            noCallbacks=!code.Any(o=>o.Chip?.Template?.Extension!=null);
+            noCallbacks=!ActiveCode.Any(o=>o.Chip?.Template?.Extension!=null);
             if(snapshot) BindSnapshotChoices();
             if(snapshot || !EventBuses || !Simulator.FastConflicts || !noCallbacks ||
                order!=null || recurrent.Length==0) return;
@@ -159,6 +159,11 @@ namespace DLS.Simulation
             indexed=false;
             resolverCount=0;
             activeResolvers=null;
+            if(splitResolvers)
+            {
+                BindResolverSlots();
+                return;
+            }
             if(SparseBuses && EventBuses && Simulator.FastConflicts &&
                 noCallbacks && Advance && conflicts.Count!=0)
             {
@@ -179,6 +184,11 @@ namespace DLS.Simulation
 
         void TrackResolver(Op op)
         {
+            if(splitResolvers)
+            {
+                SetResolverActive((ResolverOp)op,!op.Reusable);
+                return;
+            }
             if(!op.Reusable)
             {
                 if(op.ActiveResolver<0) activeResolvers[op.ActiveResolver=resolverCount++]=op;

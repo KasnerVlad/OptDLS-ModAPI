@@ -63,6 +63,11 @@ namespace DLS.Game
 
 		readonly HashSet<string> builtinChipNames = new(ChipDescription.NameComparer);
 		readonly Dictionary<string, ChipDescription> descriptionFromNameLookup = new(ChipDescription.NameComparer);
+		// A parent occurs once in the invalidation walk, but every child ID
+		// matters when projecting a change onto concrete instances.
+		readonly Dictionary<string, Dictionary<ChipDescription, int[]>> placements = new(ChipDescription.NameComparer);
+		readonly Dictionary<ChipDescription, string[]> indexedNames = new();
+		readonly Dictionary<ChipDescription, int> positions = new();
 
 		readonly List<ChipDescription> hiddenChips = new();
 
@@ -92,9 +97,11 @@ namespace DLS.Game
 			if (Compiler == null) InvalidatePlans();
 			Version++;
 			descriptionFromNameLookup.Clear();
-			foreach (ChipDescription desc in allChips)
+			for (int i=0;i<allChips.Count;i++)
 			{
+				var desc=allChips[i];
 				descriptionFromNameLookup.Add(desc.Name, desc);
+				IndexParent(desc,i);
 			}
 
 			foreach (ChipDescription desc in hiddenChips)
@@ -103,6 +110,34 @@ namespace DLS.Game
 			}
 		}
 
+		void IndexParent(ChipDescription desc,int position)
+		{
+			positions[desc]=position;
+			if (desc.SubChips == null || desc.SubChips.Length==0) return;
+			var names=new List<string>();
+			foreach (var group in desc.SubChips.GroupBy(s=>s.Name,ChipDescription.NameComparer))
+			{
+				if (group.Key==null) continue;
+				if (!placements.TryGetValue(group.Key,out var parents))
+					placements.Add(group.Key,parents=new Dictionary<ChipDescription,int[]>());
+				parents.Add(desc,group.Select(s=>s.ID).ToArray());
+				names.Add(group.Key);
+			}
+			indexedNames[desc]=names.ToArray();
+		}
+
+		void UnindexParent(ChipDescription desc)
+		{
+			positions.Remove(desc);
+			// The editor may already have modified desc.SubChips in place.
+			if (!indexedNames.Remove(desc,out var names)) return;
+			foreach (var name in names)
+			{
+				var parents=placements[name];
+				parents.Remove(desc);
+				if (parents.Count==0) placements.Remove(name);
+			}
+		}
 
 		public bool IsBuiltinChip(string name) => builtinChipNames.Contains(name);
 
@@ -115,47 +150,43 @@ namespace DLS.Game
 		public void RemoveChip(string chipName)
 		{
 			Compiler.Invalidate(chipName);
-			allChips.RemoveAll(c => c.NameMatch(chipName));
-			RebuildChipDescriptionLookup();
+			if (!TryGetChipDescription(chipName,out var old) || !positions.TryGetValue(old,out int index)) return;
+			UnindexParent(old);
+			descriptionFromNameLookup.Remove(chipName);
+			allChips.RemoveAt(index);
+			for (int i=index;i<allChips.Count;i++) positions[allChips[i]]=i;
+			Version++;
 		}
 
 		public void NotifyChipSaved(ChipDescription description)
 		{
 			Compiler.Invalidate(description.Name);
-			// Replace chip description if already exists
-			bool foundChip = false;
-
-			for (int i = 0; i < allChips.Count; i++)
-			{
-				if (allChips[i].NameMatch(description.Name))
-				{
-					allChips[i] = description;
-					foundChip = true;
-					break;
-				}
-			}
-
-			// Otherwise add as new description
-			if (!foundChip) AddChipToLibrary(description);
-
-			RebuildChipDescriptionLookup();
+			Store(description,description.Name);
 		}
 
 		public void NotifyChipRenamed(ChipDescription description, string nameOld)
 		{
 			Compiler.Invalidate(nameOld);
 			Compiler.Invalidate(description.Name);
-			// Replace chip description
-			for (int i = 0; i < allChips.Count; i++)
-			{
-				if (allChips[i].NameMatch(nameOld))
-				{
-					allChips[i] = description;
-					break;
-				}
-			}
+			Store(description,nameOld);
+		}
 
-			RebuildChipDescriptionLookup();
+		void Store(ChipDescription description,string previousName)
+		{
+			if (!ChipDescription.NameMatch(description.Name,previousName) && HasChip(description.Name))
+				throw new System.ArgumentException("Duplicate chip name",nameof(description));
+			int index=allChips.Count;
+			if (TryGetChipDescription(previousName,out var old))
+			{
+				index=positions[old];
+				UnindexParent(old);
+				descriptionFromNameLookup.Remove(previousName);
+				allChips[index]=description;
+			}
+			else AddChipToLibrary(description);
+			descriptionFromNameLookup.Add(description.Name,description);
+			IndexParent(description,index);
+			Version++;
 		}
 
 		public string[] GetAllCustomChipNames()
@@ -176,19 +207,13 @@ namespace DLS.Game
 		// Returns the descriptions of all chips that use the given chip as a direct subchip
 		public ChipDescription[] GetDirectParentChips(string chipName)
 		{
-			List<ChipDescription> parents = new();
-
-			foreach (ChipDescription other in allChips)
-			{
-				if (other.SubChips == null) continue;
-				if (other.SubChips.Any(subchip => ChipDescription.NameMatch(subchip.Name, chipName)))
-				{
-					parents.Add(other);
-				}
-			}
-
-			return parents.ToArray();
+			return chipName!=null && placements.TryGetValue(chipName,out var parents)
+				? parents.Keys.OrderBy(p=>positions[p]).ToArray() : System.Array.Empty<ChipDescription>();
 		}
+
+		internal IReadOnlyList<int> GetChildIds(ChipDescription parent,string name) =>
+			placements.TryGetValue(name,out var parents) && parents.TryGetValue(parent,out var ids)
+				? ids : System.Array.Empty<int>();
 
 		void AddChipToLibrary(ChipDescription description, bool hidden = false)
 		{

@@ -11,13 +11,24 @@ namespace DLS.Simulation
     {
         internal static bool MixedEnabled=true;
         internal MixedPlan Mixed;
+        bool mixedPending;
+
+        // A sparse edit invalidates the packed layout. Pay for a new one
+        // only when a caller actually requests another multi-tick batch.
+        internal bool PrepareMixedBatch()
+        {
+            if(mixedPending) BindMixed();
+            return Mixed!=null;
+        }
+
         void BindMixed()
         {
+            mixedPending=false;
             Mixed=null;
             if(!MixedEnabled || order!=null || OrderedExtension || root.IsBuiltin ||
                root.SubChips.Length ==0 || root.Template?.Pure==true) return;
             bool nested=false;
-            foreach(var op in code)
+            foreach(var op in ActiveCode)
             {
                 if(op.Resolve!=null) continue;
                 if(op.Boundary) { nested|=op.Chip!=root; continue; }
@@ -25,7 +36,7 @@ namespace DLS.Simulation
             }
             // Conflicting routes across a hierarchical snapshot have multiple
             // resolution phases. Keep those in EventPlan.
-            if(snapshot && nested && conflicts.Count!=0) return;
+            if(snapshot && nested && ConflictCount!=0) return;
             Mixed=new MixedPlan(root,snapshot);
         }
 
@@ -36,8 +47,8 @@ namespace DLS.Simulation
             Links+=result.Links;
             // The sparse interpreter can resume on the very next single step.
             calendar.Clear();
-            current.MarkAll();
-            foreach(var op in code)
+            Refresh();
+            foreach(var op in ActiveCode)
             {
                 op.Reusable=false;
                 foreach(var p in op.Write) p.Sent=false;

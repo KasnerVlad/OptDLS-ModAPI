@@ -170,6 +170,8 @@ namespace DLS.Simulation
                 if(same) { ReusedResolutions++; return; }
             }
             uint old=target.State;
+            if(splitResolvers && indexed && op is ResolverOp resolver && resolver.PrefixRevision!=choiceRevision)
+                RefreshPrefix(resolver);
             uint state=indexed ? op.ChoicePrefix.Apply(decisionSeed) : 0;
             op.Reusable=true;
             target.Copy(op.Read[0]);

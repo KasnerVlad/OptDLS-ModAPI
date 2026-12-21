@@ -1,0 +1,8 @@
+<Project>
+  <!-- Unity's Rider projects import Microsoft.Common.props after declaring
+       their output paths. Editor and Player projects share AssemblyName. -->
+  <PropertyGroup Condition="'$(_TargetFrameworkDirectories)' == 'non_empty_path_generated_by_unity.rider.package'">
+    <BaseIntermediateOutputPath>obj\$(MSBuildProjectName)\</BaseIntermediateOutputPath>
+    <OutputPath Condition="'$(OutputPath)' == 'Temp\Bin\Debug\Unity.Rider.Editor\'">Temp\Bin\Debug\$(MSBuildProjectName)\</OutputPath>
+  </PropertyGroup>
+</Project>

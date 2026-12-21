@@ -84,6 +84,30 @@ namespace DLS.Kernel
             }
         }
 
+        // Dense restart after an ordered pass. The active rank count can
+        // shrink while the tree retains its capacity for subsequent edits.
+        public void MarkPrefix(int count)
+        {
+            if((uint)count>Layout.Count) throw new ArgumentOutOfRangeException(nameof(count));
+            if(count==Layout.Count) { MarkAll(); return; }
+            if(single)
+            {
+                leafWord=count==0 ? 0 : ulong.MaxValue>>(64-count);
+                return;
+            }
+            for(int level=0;level<Layout.Offsets.Length;level++)
+            {
+                int at=Layout.Offsets[level];
+                int end=at+Layout.Lengths[level];
+                int whole=at+(count>>6);
+                for(;at<whole;at++) words[at]=ulong.MaxValue;
+                int bits=count&63;
+                if(bits!=0) words[at++]=ulong.MaxValue>>(64-bits);
+                for(;at<end;at++) words[at]=0;
+                count=(count>>6)+(bits==0 ? 0 : 1);
+            }
+        }
+
         void MarkLevels(int rank)
         {
             int[] offsets = Layout.Offsets;
@@ -129,6 +153,40 @@ namespace DLS.Kernel
             for (int level=Layout.Offsets.Length-1;level>0;level--)
                 index = (index<<6) + math.tzcnt(words[Layout.Offsets[level]+index]);
             return index;
+        }
+
+        // Read the minimum without consuming a mark in a merged schedule.
+        public int FirstRank()
+        {
+            int chunk=FirstChunk();
+            return chunk<0 ? -1 : (chunk<<6)+FirstBit(single ? leafWord : words[chunk]);
+        }
+
+        // Skip the exhausted suffix of each word via its parent, then
+        // descend to the first occupied leaf. The caller handles wraparound.
+        public int FirstAtOrAfter(int rank)
+        {
+            if((uint)rank>=Layout.Count) return -1;
+            if(single)
+            {
+                ulong tail=leafWord & (ulong.MaxValue<<rank);
+                return tail==0 ? -1 : FirstBit(tail);
+            }
+            for(int level=0;level<Layout.Offsets.Length;level++)
+            {
+                int word=rank>>6;
+                if(word>=Layout.Lengths[level]) return -1;
+                ulong bits=words[Layout.Offsets[level]+word] & (ulong.MaxValue<<(rank&63));
+                if(bits!=0)
+                {
+                    int index=(word<<6)+FirstBit(bits);
+                    while(level>0)
+                        index=(index<<6)+FirstBit(words[Layout.Offsets[--level]+index]);
+                    return index;
+                }
+                rank=word+1;
+            }
+            return -1;
         }
 
         public bool Full(int chunk) => single ? leafWord==Layout.Tails[0] : words[chunk] ==

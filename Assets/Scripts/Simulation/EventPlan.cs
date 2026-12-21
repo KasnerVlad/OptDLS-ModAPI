@@ -11,11 +11,11 @@ namespace DLS.Simulation
     // and exit points where SimpleDLS may observe a late value.
     internal sealed partial class EventPlan : IDisposable
     {
-        sealed class Op
+        class Op
         {
             internal SimChip Chip;
             internal SimPin[] Read, Write;
-            internal bool Stage, Boundary, DrawBefore, Pending;
+            internal bool Stage, Boundary, ExitBoundary, DrawBefore, Pending;
             internal int Rank, TimerId, Degree, Level, GraphId;
             internal int BitTable=-1,GroupEnd,FeedbackEnd;
             internal Region Region;
@@ -34,6 +34,10 @@ namespace DLS.Simulation
         readonly bool snapshot;
         int snapshotOrdinal;
         Op[] code, spare;
+        // SimpleDLS retains room for structural edits in both alternating
+        // buffers. Snapshot uses its full base array and separate pages.
+        int codeCount;
+        ArraySegment<Op> ActiveCode => new ArraySegment<Op>(code,0,codeCount);
         Op[] recurrent;
         Op[] clocks, keys, pulses;
         Op[] buffer;
@@ -52,7 +56,7 @@ namespace DLS.Simulation
         ulong ready;
 
         public long Executed, Partial, Full, Links;
-        public int Count => code.Length;
+        public int Count => codeCount + slotCount + (tail==null ? 0 : tail.Live-tail.Retired.Count);
         internal bool OrderedExtension { get; private set; }
         internal string LayoutStats => $"{native.Count},{native.Sum(b=>b.VectorLanes)},{native.Sum(b=>b.DirectReads)},{native.Sum(b=>b.SharedReads)}";
         public bool Packed => native.Any(block=>block.Packed);
@@ -130,6 +134,7 @@ namespace DLS.Simulation
                 for(int i=0;i<c.SubChips.Length;i++) Emit(c.SubChips[snapshot ? i : c.SubChips.Length-i-1]);
                 c.Exit=ops.Count;
                 Add(c,c.OutputPins,c.OutputPins,false,true);
+                ops[^1].ExitBoundary=true;
             }
             try { Emit(root); }
             catch { Dispose(); throw; }
@@ -151,14 +156,24 @@ namespace DLS.Simulation
                 foreach(var pin in pins)
                 {
                     if(!inputs.TryGetValue(pin,out var sources)) continue;
-                    var resolve=new Op { Resolve=pin,Read=sources.ToArray(),Write=new[]{pin},Choices=new bool[sources.Count-1],Previous=new uint[sources.Count] };
+                    var resolve=new ResolverOp { Resolve=pin,Read=sources.ToArray(),Write=new[]{pin},Choices=new bool[sources.Count-1],Previous=new uint[sources.Count] };
                     conflicts.Add(resolve);
                     pin.Resolver=ops.Count;
                     ops.Add(resolve);
                 }
                 SortRoutes(ops);
+                // Keep the legacy schedule as an independent reference and for callbacks.
+                splitResolvers=!section && LocalEnabled && EditSnapshotBuses &&
+                    !ops.Any(o=>o.Chip?.Template?.Extension!=null);
+                if(splitResolvers || section)
+                {
+                    ops.RemoveAll(o=>o.Resolve!=null);
+                    for(int i=0;i<pins.Count;i++) pins[i].Resolver=i;
+                    pinCapacity=pins.Count;
+                }
             }
             code=ops.ToArray();
+            codeCount=code.Length;
             if(!snapshot) spare=new Op[code.Length];
             if(selfFeed)
             {
@@ -195,6 +210,7 @@ namespace DLS.Simulation
                (code[0].Native!=null || code[0].Region!=null &&
                 (!snapshot || root.Template.Table.delayTicks==1 && root.Template.Table.outputDelays==null)))
                 single=code[0];
+            if(splitResolvers) InitializeResolverSlots();
             BindBuses();
             CompileTransfers();
             if(snapshot) BindMixed();
@@ -204,9 +220,24 @@ namespace DLS.Simulation
                 current=new Tree64(layout);
                 next=new Tree64(layout);
                 calendar=new Calendar(code.Length);
+                if(splitResolvers) resolverQueue=new Tree64(layout);
+#if ENABLE_MONO
+                if(!primedOrder && PrimeOrder && !snapshot && LocalEnabled && StableWires && BranchWires &&
+                   SparseOrder && Simulator.ShareSignals && noCallbacks && root.SubChips.Length>=64)
+                {
+#if SIM_TEST || UNITY_EDITOR
+                    long started=MeasureOrder ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+#endif
+                    ReadyChildren.Prime();
+                    primedOrder=true;
+#if SIM_TEST || UNITY_EDITOR
+                    if(MeasureOrder) PrimeTicks=System.Diagnostics.Stopwatch.GetTimestamp()-started;
+#endif
+                }
+#endif
             }
             catch { Dispose(); throw; }
-            current.MarkAll();
+            Refresh();
         }
 
         // Primitive outputs cut feedback. Sorting only the zero-delay portion
@@ -242,7 +273,14 @@ namespace DLS.Simulation
 
         internal void Refresh()
         {
-            current.MarkAll();
+            current.MarkPrefix(codeCount);
+            if(tail!=null)
+            {
+                foreach(int rank in tail.Retired) current.Unmark(rank);
+                for(int i=0;i<tail.Used;i++)
+                    if(tail[tail.Start+i]!=null) tail.Mark(tail.Start+i);
+            }
+            for(var op=firstResolver;op!=null;op=op.NextPin) QueueResolver(op);
         }
 
         int position;
@@ -280,14 +318,16 @@ namespace DLS.Simulation
 
         internal void AfterOrderPass(bool reordered)
         {
+            ResetStableWires(true);
             if(reordered || reindexChildren)
             {
                 reindexChildren=false;
                 position=0;
                 Reindex(root);
+                if(position!=codeCount) throw new InvalidOperationException("Incorrect ordered plan length");
                 (code,spare)=(spare,code);
             }
-            for(int i=0;i<code.Length;i++)
+            for(int i=0;i<codeCount;i++)
             {
                 var op=code[i];
                 SetRank(op,i);
@@ -295,15 +335,16 @@ namespace DLS.Simulation
                 op.Region?.Invalidate();
                 if(!op.Chip.ImageView) op.Native?.Invalidate();
             }
-            current.MarkAll();
+            current.MarkPrefix(codeCount);
             calendar.Clear();
             BindSignals();
             BindBuses();
             CompileTransfers(true);
+            spareHasReferences=true;
             BindMixed();
         }
 
-        internal bool CanBatch => !snapshot && code.Length==1 && code[0].Native?.CanBatch==true;
+        internal bool CanBatch => !snapshot && codeCount==1 && code[0].Native?.CanBatch==true;
         internal int RunTicks(int count,ref int requests,out uint last)
         {
             bool active=!current.Empty;
@@ -375,29 +416,57 @@ namespace DLS.Simulation
             if(!frozen)
             {
                 var pins=root.InputPins;
-                if(CoalesceInputs && external.Length>=8)
+#if SIM_TEST || UNITY_EDITOR
+                PortSamples+=inputPorts?.Pins!=null ? inputPorts.Count : pins.Length;
+#endif
+                if(inputPorts?.Pins!=null)
                 {
-                    if(ScanInputs(pins)) current.Mark(pins[0].Consumer);
+                    // The entry boundary sends every connected input together.
+                    // A new wire clears Sent even if its voltage did not change.
+                    bool changed=false;
+                    for(int i=0;i<inputPorts.Count;i++)
+                    {
+                        var pin=inputPorts.Pins[i];
+                        changed|=!pin.Sent || pin.SentValue!=pin.State;
+                    }
+                    if(changed) current.Mark(0);
+                }
+                else if(CoalesceInputs && external.Length>=8)
+                {
+                    if(ScanInputs(pins)) MarkSnapshot(pins[0].Consumer);
                 }
                 else for(int i=0;i<external.Length;i++)
                 {
                     var p=pins[i];
                     if(external[i]==p.State) continue;
                     external[i]=p.State;
-                    current.Mark(p.Consumer);
+                    MarkSnapshot(p.Consumer);
                 }
             }
             if(lastKeys!=SimKeyboardHelper.Keys)
             {
                 lastKeys=SimKeyboardHelper.Keys;
                 foreach(var op in keys) current.Mark(op.Rank);
+                if(tail!=null) foreach(var op in tail.Keys) tail.Mark(op.Rank);
             }
             if(period!=Simulator.stepsPerClockTransition)
             {
                 period=Simulator.stepsPerClockTransition;
                 foreach(var op in clocks) current.Mark(op.Rank);
+                if(tail!=null) foreach(var op in tail.Clocks) tail.Mark(op.Rank);
             }
+#if SIM_TEST || UNITY_EDITOR
+            int scheduled=calendar.Count;
+#endif
             calendar.Wake(Simulator.simulationFrame,current,timerRanks);
+#if SIM_TEST || UNITY_EDITOR
+            OrderedTimerWakes+=scheduled-calendar.Count;
+#endif
+            if(tail!=null)
+            {
+                tail.Timers.Wake(Simulator.simulationFrame,tail.Stages,null,tail.Generations);
+                foreach(var op in tail.Required) tail.Mark(op.Rank);
+            }
             foreach(var op in required)
             {
                 op.DeliveryOnly=Simulator.FastConflicts && !op.RequiresTick && !current.Contains(op.Rank);
@@ -409,29 +478,38 @@ namespace DLS.Simulation
                 // All choices belong to the same tick, including publication.
                 decisionSeed=Simulator.Pcg;
                 Simulator.Pcg=snapshotAdvance.Apply(decisionSeed);
-                ReusedResolutions+=conflicts.Count-resolverCount;
+                ReusedResolutions+=ConflictCount-resolverCount;
                 BusVisits+=resolverCount;
-                for(int i=0;i<resolverCount;i++) current.Mark(activeResolvers[i].Rank);
+                if(splitResolvers)
+                {
+                    for(var op=activeHead;op!=null;op=op.NextActive) QueueResolver(op);
+                }
+                else for(int i=0;i<resolverCount;i++) current.Mark(activeResolvers[i].Rank);
             }
-            if(Quiet && current.Empty && (conflicts.Count==0 || indexed) && next.Empty)
+            if(Quiet && current.Empty && !ExtraReady && queuedResolvers==0 && (ConflictCount==0 || indexed) && next.Empty)
             {
                 QuietTicks++;
                 return;
             }
-            if(!indexed && conflicts.Count!=0)
-            foreach(var op in conflicts)
+            if(!indexed && ConflictCount!=0)
             {
-                BusVisits++;
-                for(int i=0;i<op.Choices.Length;i++) op.Choices[i]=Simulator.RandomBool();
-                if(!EventBuses || !Simulator.FastConflicts || !op.Reusable) current.Mark(op.Rank);
-                else ReusedResolutions++;
+                if(splitResolvers)
+                {
+                    for(var op=firstResolver;op!=null;op=op.NextPin) DrawChoices(op);
+                }
+                else foreach(var op in conflicts) DrawChoices(op);
             }
             Drain(false);
             if(snapshot)
             {
-                for(int i=0;i<commitCount;i++) Forward(buffer[i],true);
+                for(int i=0;i<commitCount;i++)
+                {
+                    Forward(buffer[i],true);
+                    buffer[i]=null;
+                }
                 commitCount=0;
                 Drain(true);
+                if(tail!=null) (tail.Stages,tail.Later)=(tail.Later,tail.Stages);
             }
             (current,next)=(next,current);
             if(!bound && !snapshot) BindSignals();
@@ -448,7 +526,7 @@ namespace DLS.Simulation
 
         void Drain(bool publishing)
         {
-            bool local=LocalLeaves && noCallbacks && !snapshot && (code.Length>64 || hasFeedback);
+            bool local=LocalLeaves && noCallbacks && !snapshot && (codeCount>64 || hasFeedback);
             if(!local) { DrainCore(publishing,false); return; }
             try { DrainCore(publishing,true); }
             finally
@@ -466,10 +544,23 @@ namespace DLS.Simulation
 
         void DrainCore(bool publishing,bool local)
         {
-            while(!current.Empty)
+            while(!current.Empty || queuedResolvers!=0 || ExtraReady)
             {
-                int chunk=current.FirstChunk();
-                bool full=current.Full(chunk);
+                // Resolve all inputs of a route before its read. Stage inputs
+                // share one barrier, before any device changes its outputs.
+                int selected=-1;
+                if(tail!=null && (ExtraReady || queuedResolvers!=0))
+                {
+                    selected=TakeSectionWork(publishing);
+                    if(selected<0) continue;
+                }
+                else if(queuedResolvers!=0 && (current.Empty || resolverQueue.FirstRank()<=current.FirstRank()))
+                {
+                    DrainResolvers(publishing,resolverQueue.FirstRank());
+                    continue;
+                }
+                int chunk=selected<0 ? current.FirstChunk() : -1;
+                bool full=selected<0 && current.Full(chunk);
                 if(full) Full++; else Partial++;
                 if(local)
                 {
@@ -480,13 +571,14 @@ namespace DLS.Simulation
                 do
                 {
                     int rank;
-                    if(local)
+                    if(selected>=0) rank=selected;
+                    else if(local)
                     {
                         rank=(chunk<<6)+(full ? bit++ : Tree64.FirstBit(ready));
                         ready&=ready-1;
                     }
                     else rank=current.Take(chunk,full ? bit++ : -1);
-                    Op op=code[rank];
+                    Op op=SnapshotAt(rank);
                     if(op.DeliveryOnly)
                     {
                         op.DeliveryOnly=false;
@@ -537,28 +629,38 @@ namespace DLS.Simulation
                     {
                         if(op.Native!=null) op.Native.Evaluate();
                         else if(op.Region!=null)
-                            calendar.Schedule(op.TimerId,op.Region.Evaluate());
+                            ScheduleTimer(op,op.Region.Evaluate());
                         else
                         {
                             Simulator.ProcessBuiltinChip(op.Chip);
                             if(op.Chip.ChipType==ChipType.Pulse)
-                                calendar.Schedule(op.TimerId,op.Chip.PulseDue);
+                                ScheduleTimer(op,op.Chip.PulseDue);
                             if(op.Chip.ChipType==ChipType.Clock)
                             {
                                 long now=Simulator.simulationFrame;
                                 long delta=period>0 ? period-now%period : long.MaxValue;
-                                calendar.Schedule(op.TimerId,period<=0 || now>long.MaxValue-delta ? -1 : now+delta);
+                                ScheduleTimer(op,period<=0 || now>long.MaxValue-delta ? -1 : now+delta);
                             }
                         }
                     }
-                    if(snapshot && op.Stage) buffer[commitCount++]=op;
+                    if(snapshot && op.Stage)
+                    {
+                        if(commitCount==buffer.Length) Array.Resize(ref buffer,checked(buffer.Length*2));
+                        buffer[commitCount++]=op;
+                    }
                     else Forward(op,publishing);
-                } while(local ? ready!=0 : current.Pending(chunk));
+                } while(local ? ready!=0 : selected<0 && queuedResolvers==0 && !ExtraReady && current.Pending(chunk));
             }
         }
 
         void Mark(int target,int source,bool publishing)
         {
+            if(target>=codeCount)
+            {
+                if(publishing && tail[target].Stage) tail.Later.Mark(target-tail.Start);
+                else tail.Mark(target);
+                return;
+            }
             bool defer=snapshot ? publishing && code[target].Stage : target<=source;
             if(!snapshot && recurrent.Length!=0 && !defer) code[target].DeliveryOnly=false;
             if(defer) next.Mark(target);
@@ -567,8 +669,25 @@ namespace DLS.Simulation
 
         void Forward(Op op,bool publishing)
         {
-            foreach(var pin in op.Write)
+            var pins=op.Write;
+            int count=pins.Length;
+            if(op.Boundary)
             {
+                // Indexed root outputs have no outgoing wires. The producer
+                // already copied their value and author before this boundary.
+                if(op.ExitBoundary && outputPorts!=null) return;
+                if(!op.ExitBoundary && inputPorts?.Pins!=null)
+                {
+                    pins=inputPorts.Pins;
+                    count=inputPorts.Count;
+                }
+#if SIM_TEST || UNITY_EDITOR
+                if(op.Chip==root) PortWrites+=count;
+#endif
+            }
+            for(int i=0;i<count;i++)
+            {
+                var pin=pins[i];
                 if((!pin.DrivesConflict || compiledBuses) && pin.Sent && pin.SentValue==pin.State) continue;
                 bool changed=!pin.DrivesConflict || !pin.Sent || pin.SentValue!=pin.State;
                 pin.Sent=true;
@@ -593,7 +712,8 @@ namespace DLS.Simulation
                     }
                     else if(p.numInputConnections>1)
                     {
-                        if(snapshot) Mark(p.Resolver,op.Rank,publishing);
+                        if(splitResolvers) QueueResolver(ResolverAt(p.Resolver));
+                        else if(snapshot) Mark(p.Resolver,op.Rank,publishing);
                         else
                         {
                             uint old=p.State;
@@ -623,8 +743,8 @@ namespace DLS.Simulation
                 if(!c.Closed || c.ClosedInputs!=null) c.Template.Slots.Execute(c,true);
                 return;
             }
-            if(!visible.TryGetValue(c,out var level) && c.Entry>=0 && c.Entry<code.Length &&
-                code[c.Entry].Chip==c && code[c.Entry].Native is { } block)
+            if(!visible.TryGetValue(c,out var level) && c.Entry>=0 && c.Entry<codeCount &&
+                code[c.Entry]?.Chip==c && code[c.Entry].Native is { } block)
                 visible[c]=level=new LogicBlock.VisibleLevel(block);
             level?.Publish(c,visible);
             c.Region?.Restore();
@@ -634,12 +754,21 @@ namespace DLS.Simulation
         {
             foreach(var op in pulses)
                 if(op.Chip.PulseDue>=0) op.Chip.InternalState[1]=(uint)Math.Max(0,op.Chip.PulseDue-Simulator.simulationFrame-1);
+            if(tail!=null)
+            {
+                foreach(var op in tail.Pulses)
+                    if(op.Chip.PulseDue>=0) op.Chip.InternalState[1]=(uint)Math.Max(0,op.Chip.PulseDue-Simulator.simulationFrame-1);
+                foreach(var region in tail.Regions) region.Restore();
+            }
             foreach(var region in regions) region.Restore();
             foreach(var block in native) block.Restore();
         }
         public void Dispose()
         {
             DetachSignals();
+            readyChildren?.Dispose();
+            tail?.Dispose();
+            resolverQueue?.Dispose();
             calendar?.Dispose();
             current?.Dispose();
             next?.Dispose();

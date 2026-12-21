@@ -25,7 +25,7 @@ namespace DLS.Simulation
             bool safe=!snapshot && noCallbacks && order==null;
             shortcuts=safe && ShortRoutes;
             int forks=0;
-            for(int i=code.Length-1;i>=0;i--)
+            for(int i=codeCount-1;i>=0;i--)
             {
                 var op=code[i];
                 op.BitTable=-1;
@@ -62,18 +62,18 @@ namespace DLS.Simulation
             if(forks>0 && (forkStack==null || forkStack.Length<forks)) forkStack=new SimPin[forks];
             hasFeedback=false;
             if(!safe || !BitPrograms || !LocalLeaves) return;
-            if(ordered && ArrangeBits && code.Length>64) ArrangeIndependentBits();
+            if(ordered && ArrangeBits && codeCount>64) ArrangeIndependentBits();
             if(ordered && Graph!=null && FeedbackPrograms) CompileFeedback();
-            if(code.Length<=64) return;
+            if(codeCount<=64) return;
             if(!LaneGroups) return;
             int end=0;
-            for(int i=code.Length-1;i>=0;i--)
+            for(int i=codeCount-1;i>=0;i--)
             {
                 var op=code[i];
                 if(op.BitTable<0 || op.Write[0].DrivesConflict) continue;
                 // Any intermediate consumer ends the run. Increasing transparent
                 // routes can only go farther, never back into these lanes.
-                if(i+1>=code.Length || code[i+1].GroupEnd==0 ||
+                if(i+1>=codeCount || code[i+1].GroupEnd==0 ||
                    code[i+1].BitTable!=op.BitTable || code[i+1].Read.Length!=op.Read.Length ||
                    (i>>6)!=((i+1)>>6)) end=i+1;
                 foreach(var target in op.Write[0].ConnectedTargetPins)
@@ -89,9 +89,9 @@ namespace DLS.Simulation
         {
             Span<int> counts=stackalloc int[32];
             int Key(Op op) => op.BitTable+16*(op.Read.Length-1);
-            for(int first=0;first<code.Length;)
+            for(int first=0;first<codeCount;)
             {
-                int end=first, limit=Math.Min(code.Length,(first|63)+1);
+                int end=first, limit=Math.Min(codeCount,(first|63)+1);
                 while(end<limit)
                 {
                     var op=code[end];
@@ -191,12 +191,12 @@ namespace DLS.Simulation
         {
             bool Eligible(Op op) => op.BitTable>=0 && !op.Write[0].DrivesConflict &&
                 (FeedbackTables || op.Region==null && op.Read.Length==2);
-            for(int first=0;first<code.Length;)
+            for(int first=0;first<codeCount;)
             {
                 var head=code[first];
                 if(!Eligible(head)) { first++; continue; }
                 int component=Graph.ComponentOf(head.GraphId);
-                int end=first+1, limit=Math.Min(code.Length,(first|63)+1);
+                int end=first+1, limit=Math.Min(codeCount,(first|63)+1);
                 while(end<limit && Eligible(code[end]) && Graph.ComponentOf(code[end].GraphId)==component) end++;
                 if(end-first>1)
                 {

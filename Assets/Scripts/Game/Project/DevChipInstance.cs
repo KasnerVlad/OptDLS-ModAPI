@@ -49,8 +49,9 @@ namespace DLS.Game
 		{
 			ChipDescription desc = DescriptionCreator.CreateChipDescription(this);
 			Simulator.ApplyModifications();
-			Simulator.RestoreViews();
 			var definition = Project.ActiveProject.chipLibrary.Compiler.Compile(desc, false);
+			if (Simulator.TryRelink(SimChip, definition)) return;
+			Simulator.RestoreViews();
 			SetSimChip(DefinitionCompiler.Instantiate(definition, -1, null, SimChip));
 		}
 
@@ -320,6 +321,30 @@ namespace DLS.Game
 		}
 
 
+		internal bool RemoveIncompatibleWires(HashSet<int> owners,HashSet<(int pin,bool source)> changed,
+			ChipDescription replacement)
+		{
+			if (changed.Count==0) return false;
+			var inputs=replacement.InputPins.ToDictionary(p=>p.ID,p=>p.BitCount);
+			var outputs=replacement.OutputPins.ToDictionary(p=>p.ID,p=>p.BitCount);
+			bool Affected(PinInstance pin,bool source) => pin.parent is SubChipInstance &&
+				owners.Contains(pin.Address.PinOwnerID) && changed.Contains((pin.Address.PinID,source));
+			int before=Wires.Count;
+			foreach(var wire in Wires.ToArray())
+			{
+				var from=wire.SourcePin;
+				var to=wire.TargetPin;
+				bool writer=Affected(from,true),reader=Affected(to,false);
+				if(!writer && !reader) continue;
+				var output=from.bitCount;
+				var input=to.bitCount;
+				if(writer && !outputs.TryGetValue(from.Address.PinID,out output) ||
+				   reader && !inputs.TryGetValue(to.Address.PinID,out input) || output!=input)
+					DeleteWire(wire);
+			}
+			return before!=Wires.Count;
+		}
+
 		public bool DeleteWiresAttachedToPinOfSubChip(int pinID)
 		{
 			bool anyDeleted = false;
@@ -369,6 +394,30 @@ namespace DLS.Game
 			}
 		}
 
+
+		// A replacement is one editor action. Detach every old simulation
+		// edge before freeing the instance ID, including parallel wires.
+		// Keep the editor's wire objects so branches and points stay linked.
+		internal void ReplaceChild(SubChipInstance old, SubChipInstance replacement,
+			List<(WireInstance wire, PinInstance source, PinInstance target)> attached, HashSet<WireInstance> incompatible)
+		{
+			bool forward = ForwardEdit();
+			foreach (var (wire, _, _) in attached)
+			{
+				if (incompatible.Contains(wire)) DeleteWire(wire);
+				else if (forward) Simulator.RemoveConnection(SimChip, wire.SourcePin.Address, wire.TargetPin.Address);
+			}
+			RemoveElement(old);
+			if (forward) Simulator.RemoveSubChip(SimChip, old.ID);
+			AddNewSubChip(replacement, false);
+			foreach (var (wire, source, target) in attached)
+			{
+				if (incompatible.Contains(wire)) continue;
+				wire.SourceConnectionInfo.pin = source;
+				wire.TargetConnectionInfo.pin = target;
+				if (forward) Simulator.AddConnection(SimChip, wire.SourcePin.Address, wire.TargetPin.Address);
+			}
+		}
 
 		public void DeleteSubChip(SubChipInstance subChip)
 		{

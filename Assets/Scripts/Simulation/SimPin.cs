@@ -17,6 +17,7 @@ namespace DLS.Simulation
 		internal void Detach()
 		{
 			Driver=null;
+			SnapshotSource=null;
 		}
 
 		public SimPin[] ConnectedTargetPins = Array.Empty<SimPin>();
@@ -33,7 +34,8 @@ namespace DLS.Simulation
 		public int numInputConnections;
 		public int numInputsReceivedThisFrame;
 
-		internal int Consumer, Resolver, SnapshotWriter, BusIndex;
+		internal int Consumer, Resolver, BusIndex;
+		internal SimPin SnapshotSource;
 		internal bool Sent, DrivesConflict, Through;
 		internal uint SentValue;
 		public readonly int Width;
