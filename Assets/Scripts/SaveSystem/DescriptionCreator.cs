@@ -10,6 +10,65 @@ namespace DLS.SaveSystem
 {
 	public static class DescriptionCreator
 	{
+		// Saved descriptions list a branch after its supporting wire. When
+		// the support disappears, splice its prefix into the surviving branch.
+		// Keep a segment offset for branches that in turn depend on that one.
+		internal static ChipDescription WithoutChild(ChipDescription parent,string name)
+		{
+			var removed=new HashSet<int>();
+			var children=new List<SubChipDescription>(parent.SubChips.Length);
+			foreach(var child in parent.SubChips)
+				if(ChipDescription.NameMatch(child.Name,name)) removed.Add(child.ID);
+				else children.Add(child);
+			if(removed.Count==0) throw new InvalidOperationException("Outdated parent index");
+			var wires=parent.Wires;
+			var kept=new List<WireDescription>(wires.Length);
+			var indices=new int[wires.Length];
+			var shifts=new int[wires.Length];
+			for(int i=0;i<wires.Length;i++)
+			{
+				var wire=wires[i];
+				if(removed.Contains(wire.SourcePinAddress.PinOwnerID) || removed.Contains(wire.TargetPinAddress.PinOwnerID))
+				{
+					indices[i]=-1;
+					continue;
+				}
+				int limit=i;
+				while(wire.ConnectionType!=WireConnectionType.ToPins)
+				{
+					int anchor=wire.ConnectedWireIndex;
+					if((uint)anchor>=limit) throw new InvalidOperationException("Invalid wire dependency");
+					if(indices[anchor]>=0)
+					{
+						wire.ConnectedWireIndex=indices[anchor];
+						wire.ConnectedWireSegmentIndex+=shifts[anchor];
+						break;
+					}
+					var support=wires[anchor];
+					int length=wire.ConnectedWireSegmentIndex+1;
+					if(wire.ConnectionType!=WireConnectionType.ToWireSource || length<1 ||
+					   length>=support.Points.Length || !PinAddress.Equals(wire.SourcePinAddress,support.SourcePinAddress))
+						throw new InvalidOperationException("Invalid branch connection");
+					var points=new Vector2[length+wire.Points.Length];
+					Array.Copy(support.Points,points,length);
+					wire.Points.CopyTo(points,length);
+					wire.Points=points;
+					shifts[i]+=length;
+					wire.ConnectionType=support.ConnectionType;
+					wire.ConnectedWireIndex=support.ConnectedWireIndex;
+					wire.ConnectedWireSegmentIndex=support.ConnectedWireSegmentIndex;
+					limit=anchor;
+				}
+				indices[i]=kept.Count;
+				kept.Add(wire);
+			}
+			return new ChipDescription {
+				Name=parent.Name, NameLocation=parent.NameLocation, Size=parent.Size, Colour=parent.Colour,
+				DLSVersion=parent.DLSVersion, ChipType=parent.ChipType, Displays=parent.Displays,
+				InputPins=parent.InputPins, OutputPins=parent.OutputPins, SubChips=children.ToArray(), Wires=kept.ToArray()
+			};
+		}
+
 		public static ChipDescription CreateChipDescription(DevChipInstance chip)
 		{
 			// Get previously saved customizations such as name and colour (if exist)

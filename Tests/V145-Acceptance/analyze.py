@@ -1,6 +1,6 @@
 """Validate one candidate without changing raw measurements."""
 from pathlib import Path
-import csv, hashlib, math, sys
+import csv, hashlib, json, math, sys
 from statistics import median
 from collections import defaultdict
 base=Path(__file__).resolve().parent
@@ -367,9 +367,11 @@ def verify_ordered_storage(path):
                 capacity=(capacity+capacity//4+63)&~63
             assert int(b['capacity'])==capacity>=int(b['ops']),b
             if 2<=t<34:
-                assert moved==(n+2 if t==2 else (1,0,0,1 if n==1 or mode==2 else 2)[(t-2)%4]),b
+                expected=(1,0,0,1 if n==1 or mode==2 else 2)[(t-2)%4]
+                if t==2 and 'paged' not in b:expected=n+2
+                assert moved==expected,b
             if t in (34,35,36,38):assert moved<={34:2,35:4,36:2,38:140}[t],b
-            if t==37 and not growth:assert moved==70,b
+            if t==37 and (not growth or 'paged' in b):assert moved==70,b
             if 'mode' not in b:continue
             changes=sum(int(b[k])-int(local[t-1][k]) for k in ('added','removed')) if t else 0
             assert int(b['retained'])==(changes if mode==2 else 0),b
@@ -439,6 +441,84 @@ def verify_live_definitions(path):
     print('live definitions',sum(map(len,groups.values())))
     return groups
 
+def verify_library_deletion(run,reference=None):
+    deletions=read(run/'library-deletion145.csv')
+    assert [int(r['padding']) for r in deletions]==[0,4096],run
+    for r in deletions:
+        assert (r['parents'],r['branches'],r['rollback'],r['stale'])==('2','2','True','True'),r
+        assert all(float(r[k])>=0 for k in ('ui_us','worker_us','commit_us')),r
+        assert r['worker']==str(reference is None),r
+        directory=run/('deletion-'+r['padding'])
+        if reference is not None:
+            baseline=reference/directory.name
+            for file in ('Chips/left.json','Chips/right.json','Deleted Chips/leaf.json'):
+                assert digest(directory/file)==digest(baseline/file),file
+            def settings(root):
+                data=json.loads((root/'ProjectDescription.json').read_text(encoding='utf-8-sig'))
+                del data['LastSaveTime']
+                return data
+            assert settings(directory)==settings(baseline),directory
+        if 'json_bytes' in r:
+            files=[directory/'ProjectDescription.json']+[directory/'Chips'/(n+'.json') for n in ('left','right')]
+            assert sum(p.stat().st_size for p in files)==int(r['json_bytes']),r
+            assert int(r['worker_bytes'])==-1 or int(r['worker_bytes'])>0,r
+        assert (directory/'Deleted Chips'/'leaf.json').is_file(),directory
+        assert not (directory/'Chips'/'leaf.json').exists() and not list(directory.rglob('*.tmp*')),directory
+    print('library deletions',len(deletions),'background',sum(r['worker']=='True' for r in deletions))
+
+def verify_paused_edits(run):
+    path=run/'paused-hierarchy145.csv'
+    if not path.exists():return
+    rows=read(path)
+    models=('SimpleDLS','Snapshot')
+    assert len(rows)==24,path
+    for model in models:
+        for n in (0,64,4096):
+            sample=[r for r in rows if r['model']==model and int(r['padding'])==n]
+            assert [r['action'] for r in sample]==['insert','remove','insert','retire'],sample
+            for r,add,drop in zip(sample,(1,0,1,0),(0,1,0,4)):
+                assert (int(r['inserted']),int(r['removed']))==(add,drop),r
+                assert int(r['reused_ops'])==n+(3 if drop==4 else 6),r
+                assert int(r['visited_owners'])==(1 if drop==4 else 2),r
+                assert int(r['rank_moves'])<=(0 if model=='Snapshot' else 1+drop),r
+                if 'placement_checks' in r:assert int(r['placement_checks'])<=6,r
+    phases=read(run/'edit-phases145.csv')
+    assert [r['model'] for r in phases]==list(models),run
+    for r in phases:
+        assert (r['batches'],r['input_frames'])==('2','1'),r
+        assert all(float(r[k])>=0 for k in ('ui_us','worker_us','commit_us','view_us')),r
+    print('paused edits',len(rows),'phase samples',len(phases))
+    if (run/'dependency-worker145.csv').exists():
+        workers=read(run/'dependency-worker145.csv')
+        assert [(r['model'],int(r['padding'])) for r in workers]==[(m,n) for m in models for n in (0,4096)]
+        for r in workers:
+            assert (r['placements'],r['removed'],r['revision_delta'])==('2','2','1'),r
+            assert all(float(r[k])>=0 for k in ('ui_us','worker_us','commit_us')),r
+        print('dependency worker',len(workers))
+    if (run/'library-deletion145.csv').exists():verify_library_deletion(run)
+    if (run/'mixed-wire-updates145.csv').exists():
+        mixed=read(run/'mixed-wire-updates145.csv')
+        assert [int(r['size']) for r in mixed]==[17,17,129,129,4097,4097],run
+        for managed,auto in zip(mixed[::2],mixed[1::2]):
+            assert (managed['burst'],managed['edits'],managed['overflow_slots'])==('False','136','17'),managed
+            assert all(managed[k]==auto[k] for k in managed if k!='burst'),auto
+        print('mixed route updates',len(mixed),'Burst',sum(r['burst']=='True' for r in mixed))
+    for name,key,sizes in [('mixed-sections','base_ranks',(4,62,63,64,65,4096)),
+                           ('nested-branches','padding',(0,129,4096))]:
+        path=run/(name+'145.csv')
+        if not path.exists():continue
+        rows=read(path)
+        assert [int(r[key]) for r in rows]==[n for n in sizes for _ in range(2)],path
+        for managed,auto in zip(rows[::2],rows[1::2]):
+            assert (managed['burst'],managed['ordered'])==('False','0'),managed
+            assert all(managed[k]==auto[k] for k in managed if k!='burst'),auto
+            if name=='mixed-sections':
+                assert (managed['edits'],managed['appended'],managed['links'])==('300','73','40'),managed
+            else:
+                assert (managed['sections'],managed['wires'],managed['checks'])==('4','8','1'),managed
+                assert int(managed['permutations'])>0,managed
+        print(name,len(rows),'Burst',sum(r['burst']=='True' for r in rows))
+
 def compare_ordered_wires(checks):
     runs=[checks]+sorted(base.glob(prefix+'Repeat[0-9]*'))
     summaries=[]
@@ -452,6 +532,15 @@ def compare_ordered_wires(checks):
     timers=[]
     batches=[]
     definitions=[]
+    alternate=(checks/'live-reverse145.csv').exists()
+    def verify_reverse(run,reference):
+        path=run/'live-reverse145.csv'
+        groups=verify_live_definitions(path)
+        assert read(path)[0]['local']=='1' and read(run/'live-definitions145.csv')[0]['local']=='0',path
+        for key,rows in groups.items():
+            for row,ref in zip(rows,reference[key]):
+                assert all(row[k]==ref[k] for k in ref if not k.endswith('_us')),row
+        return groups
     for run in runs:
         assert 'SIM_TEST_OK' in (run/'player.log').read_text(errors='replace'),run
         path=run/'ordered-wires145.csv'
@@ -506,6 +595,7 @@ def compare_ordered_wires(checks):
         if (checks/'live-definitions145.csv').exists():
             groups=verify_live_definitions(run/'live-definitions145.csv')
             definitions.append(groups)
+            if alternate:definitions.append(verify_reverse(run,groups))
             trace.extend(tuple(v for k,v in r.items() if not k.endswith('_us'))
                          for key in sorted(groups) for r in groups[key])
         if run==checks: reference=trace
@@ -513,9 +603,16 @@ def compare_ordered_wires(checks):
     save('ordered-wires',summaries[0])
     if definitions:
         edits=base/(prefix+'Edits')
+        for run in runs:verify_paused_edits(run)
+        sync=base/(prefix+'Sync')
+        if (checks/'library-deletion145.csv').exists() and sync.is_dir():
+            assert 'SIM_TEST_OK' in (sync/'player.log').read_text(errors='replace'),sync
+            verify_library_deletion(sync,checks)
         if edits.is_dir():
+            verify_paused_edits(edits)
             assert 'SIM_TEST_OK' in (edits/'player.log').read_text(errors='replace'),edits
             extra=verify_live_definitions(edits/'live-definitions145.csv')
+            if alternate:verify_reverse(edits,extra)
             for key,rows in extra.items():
                 for row,ref in zip(rows,definitions[0][key]):
                     assert all(row[k]==ref[k] for k in ref if not k.endswith('_us')),row

@@ -158,6 +158,38 @@ namespace DLS.Game
 			Version++;
 		}
 
+		// Invalidate once while reverse links still lead to every ancestor.
+		// Only placements of the removed child changed. Reuse all other ID
+		// arrays even when a parent contains thousands of those instances.
+		internal void PublishDeletion(string name,ChipDescription[] parents)
+		{
+			RemoveChip(name);
+			foreach(var parent in parents)
+			{
+				var old=descriptionFromNameLookup[parent.Name];
+				int position=positions[old];
+				positions.Remove(old);
+				positions.Add(parent,position);
+				allChips[position]=parent;
+				descriptionFromNameLookup[parent.Name]=parent;
+				var names=indexedNames[old];
+				indexedNames.Remove(old);
+				var retained=new string[names.Length-1];
+				int count=0;
+				foreach(string key in names)
+				{
+					if(ChipDescription.NameMatch(key,name)) continue;
+					var group=placements[key];
+					var ids=group[old];
+					group.Remove(old);
+					group.Add(parent,ids);
+					retained[count++]=key;
+				}
+				if(count>0) indexedNames.Add(parent,retained);
+			}
+			placements.Remove(name);
+		}
+
 		public void NotifyChipSaved(ChipDescription description)
 		{
 			Compiler.Invalidate(description.Name);

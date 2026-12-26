@@ -14,15 +14,50 @@ namespace DLS.Kernel
             internal bool Before(Entry other) => Tick<other.Tick || Tick==other.Tick && Rank<other.Rank;
         }
 
-        NativeArray<Entry> heap;
-        NativeArray<int> position;
+        struct Storage<T> where T:struct
+        {
+            NativeArray<T> initial;
+            Pages<T> overflow;
+            internal int Length { get; private set; }
+            internal bool IsCreated => initial.IsCreated;
+            internal Storage(int count)
+            {
+                initial=new NativeArray<T>(count,Allocator.Persistent);
+                overflow=null;
+                Length=count;
+            }
+            internal T this[int index]
+            {
+                get => index<initial.Length ? initial[index] : overflow[index-initial.Length];
+                set
+                {
+                    if(index<initial.Length) initial[index]=value;
+                    else overflow[index-initial.Length]=value;
+                }
+            }
+            internal void Grow(int count)
+            {
+                if(count<=Length) return;
+                (overflow??=new Pages<T>()).Reserve(count-initial.Length);
+                Length=count;
+            }
+            internal void Dispose() => initial.Dispose();
+        }
+
+        Storage<Entry> heap;
+        Storage<int> position;
+        internal void Grow(int capacity)
+        {
+            heap.Grow(checked(capacity+1));
+            position.Grow(capacity);
+        }
         int count;
         public static int Live { get; private set; }
 
         public Calendar(int capacity)
         {
-            position=new NativeArray<int>(capacity,Allocator.Persistent);
-            try { heap=new NativeArray<Entry>(checked(capacity+1),Allocator.Persistent); }
+            position=new Storage<int>(capacity);
+            try { heap=new Storage<Entry>(checked(capacity+1)); }
             catch { position.Dispose(); throw; }
             Live++;
         }
@@ -59,6 +94,7 @@ namespace DLS.Kernel
         }
 
         public int Count => count;
+        internal int ActiveId(int index) => heap[index+1].Rank;
 
         void Place(int i,Entry entry)
         {
@@ -112,13 +148,20 @@ namespace DLS.Kernel
         // A removed section may be replaced under the same editor ID. A
         // deadline from its old incarnation must never wake the new owner.
         public void Wake(long tick,Tree64 current,int[] ranks,uint[] generations)
+            => WakeCore(tick,current,ranks,generations,null);
+
+        internal void WakePages(long tick,Tree64 current,Pages<uint> generations)
+            => WakeCore(tick,current,null,null,generations);
+
+        void WakeCore(long tick,Tree64 current,int[] ranks,uint[] generations,Pages<uint> pages)
         {
             while(count>0 && heap[1].Tick<=tick)
             {
                 var entry=heap[1];
                 int rank=entry.Rank;
                 Schedule(rank,-1);
-                if(generations!=null && generations[rank]!=entry.Generation) continue;
+                if(generations!=null && generations[rank]!=entry.Generation ||
+                   pages!=null && pages[rank]!=entry.Generation) continue;
                 current.Mark(ranks==null ? rank : ranks[rank]);
             }
         }

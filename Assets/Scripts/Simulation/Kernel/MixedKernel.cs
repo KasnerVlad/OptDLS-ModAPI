@@ -10,7 +10,7 @@ namespace DLS.Kernel
     [BurstCompile]
     public sealed unsafe class MixedKernel
     {
-        public enum Kind : byte { Inputs, Nand, Tri, Clock, Pulse, Key, Ram, Callback }
+        public enum Kind : byte { Inputs, Nand, Tri, Clock, Pulse, Key, Ram, Callback, Vacant }
         public struct Gate
         {
             public Kind Op;
@@ -18,6 +18,7 @@ namespace DLS.Kernel
             public long Due;
             public ulong Key;
             public byte Mandatory;
+            internal int Extra;
         }
         public struct Slot
         {
@@ -31,6 +32,45 @@ namespace DLS.Kernel
             public int From, To, Rank;
             public bool Conflict;
         }
+        // Additional single-driver routes are owned by the edited producer.
+        // Zero terminates the list. Indices stay valid between pinned calls.
+        internal struct AddedEdge
+        {
+            internal Edge Link;
+            internal int Previous,Next;
+        }
+        internal AddedEdge[] Added=Array.Empty<AddedEdge>();
+        // The opening arrays never move. Only the append area grows between
+        // synchronous calls. Each appended operation owns three adjacent slots
+        // (at most two inputs and one output) and space for one pulse timer.
+        internal Gate[] Tail=Array.Empty<Gate>();
+        internal Slot[] TailSlots=Array.Empty<Slot>();
+        internal uint[] TailMemory=Array.Empty<uint>();
+        int tailCount,extraRequired;
+        int[] extraForced=Array.Empty<int>();
+
+        internal int Append(bool required)
+        {
+            if(tailCount==Tail.Length)
+            {
+                int capacity=checked(Math.Max(8,tailCount*2));
+                Array.Resize(ref Tail,capacity);
+                Array.Resize(ref TailSlots,checked(3*capacity));
+                Array.Resize(ref TailMemory,3*capacity);
+                Array.Resize(ref extraForced,capacity);
+            }
+            int rank=checked(gates.Length+tailCount++);
+            if(required) extraForced[extraRequired++]=rank;
+            // No batch is executing during an edit. Queue scratch has no
+            // live contents to transfer and only grows at capacity boundaries.
+            if(rank>=layout.Count && rank>=64)
+            {
+                layout=new Tree64Layout(checked(gates.Length+Tail.Length));
+                bits=new ulong[checked(3*layout.Size)];
+            }
+            return rank;
+        }
+
         public struct Cursor
         {
             public int Count, Limit, Done, I, J, Period, Callback, Resume, Phase;
@@ -40,14 +80,20 @@ namespace DLS.Kernel
             public long Executed, Links;
             public int Snapshot, Routes;
             internal int Front, Back, Commit, Depth, Required;
+            internal int BaseCount,BaseSlots,ExtraRequired;
+            internal Gate* Tail;
+            internal Slot* TailSlots;
+            internal uint* TailMemory;
+            internal int* ExtraForced;
+            internal AddedEdge* Added;
             internal ulong* Bits;
             internal int* Levels;
             internal int* Forced;
         }
         readonly Gate[] gates;
-        readonly ulong[] bits;
+        ulong[] bits;
         readonly int[] forced;
-        readonly Tree64Layout layout;
+        Tree64Layout layout;
         readonly Edge[] links;
         readonly byte[] choices;
         readonly Slot[] slots;
@@ -64,7 +110,7 @@ namespace DLS.Kernel
                 int words=g.Op==Kind.Ram?257:g.Op==Kind.Pulse?3:0;
                 if(g.Op>Kind.Callback || g.Input<0 || g.Input>slots.Length-read ||
                     g.Op is not (Kind.Callback or Kind.Inputs) && (uint)g.Output>=slots.Length ||
-                    g.Start<0 || g.End<g.Start || g.End>links.Length ||
+                    g.Extra!=0 || g.Start<0 || g.End<g.Start || g.End>links.Length ||
                     g.Memory<0 || g.Memory>memory.Length-words) throw new ArgumentException("Invalid gate range");
             }
             foreach(var e in links)
@@ -82,7 +128,8 @@ namespace DLS.Kernel
         public void Run(bool burst,ref Cursor state,int[] random,ref int stop)
         {
             if(random.Length!=56 || (uint)state.I>55 || (uint)state.J>55 ||
-               state.Count!=gates.Length || state.Routes!=links.Length || state.Limit<1 || state.Limit>256 ||
+               state.Count!=gates.Length+tailCount || tailCount!=0 && state.Snapshot!=0 ||
+               state.Routes!=links.Length || state.Limit<1 || state.Limit>256 ||
                (uint)state.Resume>=gates.Length || state.Count<64 &&
                ((state.Ready|state.Next|state.Always|state.Dirty)>>state.Count)!=0)
                 throw new ArgumentException("Invalid continuation");
@@ -91,13 +138,25 @@ namespace DLS.Kernel
             fixed(int* always=forced)
             fixed(Cursor* c=&state)
             fixed(Gate* ops=gates)
+            fixed(Gate* more=Tail)
+            fixed(Slot* moreSlots=TailSlots)
+            fixed(uint* moreWords=TailMemory)
+            fixed(int* moreForced=extraForced)
             fixed(Slot* values=slots)
             fixed(uint* words=memory)
             fixed(Edge* edges=links)
+            fixed(AddedEdge* extra=Added)
             fixed(byte* decisions=choices)
             fixed(int* rng=random)
             fixed(int* request=&stop)
             {
+                c->BaseCount=gates.Length;
+                c->BaseSlots=slots.Length;
+                c->Tail=more;
+                c->TailSlots=moreSlots;
+                c->TailMemory=moreWords;
+                c->ExtraForced=moreForced;
+                c->ExtraRequired=extraRequired;
                 if(c->Count>64)
                 {
                     c->Bits=storage;
@@ -111,11 +170,18 @@ namespace DLS.Kernel
                         c->Back=layout.Size;
                         c->Commit=layout.Size*2;
                         Array.Clear(bits,0,bits.Length);
-                        for(int i=1;i<c->Count;i++) Mark(c,c->Back,i);
+                        for(int i=1;i<c->Count;i++)
+                            if(Op(c,ops,i)->Op!=Kind.Vacant) Mark(c,c->Back,i);
                     }
                 }
+                c->Added=extra;
                 if(burst) BurstExecuted=Dispatch(c,ops,values,words,edges,decisions,rng,request)!=0;
                 else { Iterate(c,ops,values,words,edges,decisions,rng,request); BurstExecuted=false; }
+                c->Tail=null;
+                c->TailSlots=null;
+                c->TailMemory=null;
+                c->ExtraForced=null;
+                c->Added=null;
                 c->Bits=null;
                 c->Levels=null;
                 c->Forced=null;
@@ -176,10 +242,15 @@ namespace DLS.Kernel
             uint r=unchecked(((s>>(int)((s>>28)+4))^s)*277803737u);
             return ((r>>22)^r)<uint.MaxValue/2;
         }
+        static Gate* Op(Cursor* c,Gate* ops,int rank) =>
+            rank<c->BaseCount ? ops+rank : c->Tail+(rank-c->BaseCount);
+        static Slot* Pin(Cursor* c,Slot* slots,int index) =>
+            index<c->BaseSlots ? slots+index : c->TailSlots+(index-c->BaseSlots);
+
         static void Transfer(Cursor* c,Slot* slots,Edge link,bool merge,bool union,int rank)
         {
-            ref var dst=ref slots[link.To];
-            ref var src=ref slots[link.From];
+            ref var dst=ref *Pin(c,slots,link.To);
+            ref var src=ref *Pin(c,slots,link.From);
             uint a=dst.Value,b=src.Value;
             if(merge)
             {
@@ -208,6 +279,8 @@ namespace DLS.Kernel
                 }
                 Transfer(c,v,edge,merge,merge && Draw(c),rank);
             }
+            for(int i=gate.Extra;i!=0;i=c->Added[i].Next)
+                Transfer(c,v,c->Added[i].Link,false,false,rank);
         }
         static void Snapshot(Cursor* c,Slot* v,Edge* edges,byte* choices,int first,bool commit)
         {
@@ -237,7 +310,13 @@ namespace DLS.Kernel
                         int top=c->Front;
                         c->Front=c->Back;
                         c->Back=top;
-                        for(int i=0;i<c->Required;i++) Mark(c,c->Front,c->Forced[i]);
+                        for(int i=0;i<c->Required;i++)
+                            if(ops[c->Forced[i]].Op!=Kind.Vacant) Mark(c,c->Front,c->Forced[i]);
+                        for(int i=0;i<c->ExtraRequired;i++)
+                        {
+                            int id=c->ExtraForced[i];
+                            if(Op(c,ops,id)->Op!=Kind.Vacant) Mark(c,c->Front,id);
+                        }
                     }
                     else { c->Ready=c->Next|c->Always; c->Next=0; }
                     // Inputs stay frozen within the batch. Single-driver slots
@@ -256,12 +335,12 @@ namespace DLS.Kernel
                 int rank;
                 while((rank=Pop(c,false))>=0)
                 {
-                    ref var g=ref ops[rank];
+                    ref var g=ref *Op(c,ops,rank);
                     c->Executed++;
                     if(g.Op==Kind.Inputs) { Send(c,g,rank,v,edges); continue; }
                     if(g.Op==Kind.Callback) { c->Callback=c->Resume=rank; return; }
-                    var input=v+g.Input;
-                    var m=mem+g.Memory;
+                    var input=Pin(c,v,g.Input);
+                    var m=(rank<c->BaseCount ? mem : c->TailMemory)+g.Memory;
                     uint value=0;
                     switch(g.Op)
                     {
@@ -291,8 +370,9 @@ namespace DLS.Kernel
                             value=(ushort)m[address];
                             break;
                     }
-                    if(c->Snapshot!=0 && value!=v[g.Output].Value) Changed(c,rank);
-                    v[g.Output].Value=value;
+                    var output=Pin(c,v,g.Output);
+                    if(c->Snapshot!=0 && value!=output->Value) Changed(c,rank);
+                    output->Value=value;
                     if(c->Snapshot==0) Send(c,g,rank,v,edges);
                 }
                 if(c->Snapshot!=0)

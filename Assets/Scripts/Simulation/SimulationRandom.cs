@@ -33,9 +33,17 @@ namespace DLS.Simulation
 
         internal SimulationRandom Fork()
         {
-            var copy=new SimulationRandom(1) { i=i,j=j,draws=draws };
-            table.CopyTo(copy.table,0);
+            var copy=new SimulationRandom(1);
+            copy.CopyFrom(this);
             return copy;
+        }
+
+        internal void CopyFrom(SimulationRandom source)
+        {
+            i=source.i;
+            j=source.j;
+            draws=source.draws;
+            source.table.CopyTo(table,0);
         }
 
         public int Next()

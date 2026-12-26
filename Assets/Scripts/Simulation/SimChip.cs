@@ -5,7 +5,7 @@ using DLS.Description;
 
 namespace DLS.Simulation
 {
-	public class SimChip
+	public partial class SimChip
 	{
 #if SIM_TEST || UNITY_EDITOR
 		internal static long Instances, CreatedPins;
@@ -14,7 +14,7 @@ namespace DLS.Simulation
 		public readonly int ID;
 		internal Definition Template;
 		internal Region Region;
-		internal bool Closed, CallbackFailed;
+		internal bool Closed, CallbackFailed, Retired;
         // A precompiled pure root and its editor projections have no live wires.
         // Materialize them only when crossing into the editable representation.
         internal bool ImageView, SlotView;
@@ -29,7 +29,7 @@ namespace DLS.Simulation
                 var sub=Template.Source.SubChips[i];
                 var d=Template.Children[i];
                 children[i]=new SimChip(d.Source,sub.ID,sub.InternalData,Array.Empty<SimChip>())
-                    { Template=d, CreationIndex=i, ImageView=ImageView && d.Source.ChipType==ChipType.Custom,
+                    { Template=d, Parent=this, CreationIndex=i, ImageView=ImageView && d.Source.ChipType==ChipType.Custom,
                       SlotView=SlotView && d.Source.ChipType==ChipType.Custom };
             }
             SubChips=children;
@@ -101,7 +101,7 @@ namespace DLS.Simulation
 			CreatedPins+=desc.InputPins.Length+desc.OutputPins.Length;
 #endif
 			SubChips = subChips;
-			foreach (var child in SubChips) child.CreationIndex = nextIndex++;
+			foreach (var child in SubChips) { child.Parent=this; child.CreationIndex = nextIndex++; }
 			ID = id;
 			ChipType = desc.ChipType;
 			IsBuiltin = ChipType != ChipType.Custom;
@@ -334,10 +334,24 @@ namespace DLS.Simulation
 				PublishedChildSlots+=SubChips.Length;
 #endif
 			}
+			removed.Retired=true;
 			if(pinMap==null) return;
 			childMap.Remove(id);
 			foreach(var p in removed.InputPins) pinMap.Remove((id,p.ID));
 			foreach(var p in removed.OutputPins) pinMap.Remove((id,p.ID));
+		}
+
+		internal void RetireChildren()
+		{
+			foreach (var child in SubChips) child.Retired=true;
+			SubChips=Array.Empty<SimChip>();
+			childMap.Clear();
+			pinMap.Clear();
+			foreach (var pin in InputPins) pinMap[(pin.ID,0)]=pin;
+			foreach (var pin in OutputPins) pinMap[(pin.ID,0)]=pin;
+#if SIM_TEST || UNITY_EDITOR
+			ChildPublications++;
+#endif
 		}
 
 
@@ -365,6 +379,39 @@ namespace DLS.Simulation
 
 		static SimPin CreateSimPinFromDescription(PinDescription desc, bool isInput, SimChip parent) => new(desc.ID, isInput, parent, (int)desc.BitCount);
 
+		internal void RebindPorts(ChipDescription layout, SimChip parent)
+		{
+			IndexView();
+			SimPin Bind(PinDescription desc, bool input)
+			{
+				var pin = IndexedPort(desc.ID);
+				return pin != null && pin.isInput == input && pin.Width == (int)desc.BitCount
+					? pin : CreateSimPinFromDescription(desc,input,this);
+			}
+			var inputs = layout.InputPins.Select(p => Bind(p,true)).ToArray();
+			var outputs = layout.OutputPins.Select(p => Bind(p,false)).ToArray();
+			void Index(SimPin[] pins, bool insert)
+			{
+				foreach (var pin in pins)
+				{
+					if (insert)
+					{
+						pinMap[(pin.ID,0)] = pin;
+						if (parent?.pinMap != null) parent.pinMap[(ID,pin.ID)] = pin;
+					}
+					else
+					{
+						pinMap.Remove((pin.ID,0));
+						parent?.pinMap?.Remove((ID,pin.ID));
+					}
+				}
+			}
+			Index(InputPins,false);
+			Index(OutputPins,false);
+			Index(InputPins=inputs,true);
+			Index(OutputPins=outputs,true);
+		}
+
 		public void RemovePin(int removePinID)
 		{
 			InputPins = InputPins.Where(p => p.ID != removePinID).ToArray();
@@ -380,6 +427,7 @@ namespace DLS.Simulation
 				foreach(var p in subChip.InputPins) pinMap[(subChip.ID,p.ID)]=p;
 				foreach(var p in subChip.OutputPins) pinMap[(subChip.ID,p.ID)]=p;
 			}
+			subChip.Parent=this;
 			subChip.CreationIndex = nextIndex++;
 			if (batchChildren)
 			{
@@ -402,13 +450,18 @@ namespace DLS.Simulation
 				(SimPin targetPin, SimChip targetChip) = GetSimPinFromAddressWithChip(targetPinAddress);
 
 
+				EditTransaction.Current?.Save(sourcePin);
+				EditTransaction.Current?.Save(targetPin);
+				if(targetChip!=null) EditTransaction.Current?.Save(targetChip);
+				sourcePin.EditEdge(sourcePin.ConnectedTargetPins.Length,true);
 				Array.Resize(ref sourcePin.ConnectedTargetPins, sourcePin.ConnectedTargetPins.Length + 1);
 				sourcePin.ConnectedTargetPins[^1] = targetPin;
 				targetPin.Detach();
+				targetPin.AddSource(sourcePin);
 				targetPin.numInputConnections++;
 				if (targetPin.numInputConnections == 1 && targetChip != null) targetChip.numConnectedInputs++;
 			}
-			catch (Exception)
+			catch (Exception) when (EditTransaction.Current==null)
 			{
 				// Can fail to find pin if player has edited an existing chip to remove the pin, and then a chip is opened which uses the old version of that modified chip.
 				// In that case we just ignore the failure and no connection is made.
@@ -425,12 +478,17 @@ namespace DLS.Simulation
 			{
 				if (sourcePin.ConnectedTargetPins[i] == removeTargetPin)
 				{
+					EditTransaction.Current?.Save(sourcePin);
+					EditTransaction.Current?.Save(removeTargetPin);
+					if(targetChip!=null) EditTransaction.Current?.Save(targetChip);
+					sourcePin.EditEdge(i,false);
 					SimPin[] newArray = new SimPin[sourcePin.ConnectedTargetPins.Length - 1];
 					Array.Copy(sourcePin.ConnectedTargetPins, 0, newArray, 0, i);
 					Array.Copy(sourcePin.ConnectedTargetPins, i + 1, newArray, i, sourcePin.ConnectedTargetPins.Length - i - 1);
 					sourcePin.ConnectedTargetPins = newArray;
 
 					removeTargetPin.Detach();
+					removeTargetPin.RemoveSource(sourcePin);
 					removeTargetPin.numInputConnections -= 1;
 					if (removeTargetPin.numInputConnections == 0)
 					{

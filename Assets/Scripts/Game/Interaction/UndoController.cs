@@ -114,8 +114,32 @@ namespace DLS.Game
 		public bool ReplaceSubChip(SubChipInstance original, SubChipInstance replacement)
 		{
 			if (original == null || replacement == null || original.ID != replacement.ID ||
-			    original.IsBus || replacement.IsBus || !devChip.Elements.Contains(original) ||
+			    original.IsBus != replacement.IsBus || !devChip.Elements.Contains(original) ||
 			    !devChip.CanAddSubchip(replacement.Description.Name)) return false;
+
+			if (original.IsBus)
+			{
+				// The origin selects the width of both ends. Preserve the other
+				// end's ID, position, label and flip even on a width change.
+				if (!ChipTypeHelper.IsBusOriginType(original.ChipType) ||
+				    !ChipTypeHelper.IsBusOriginType(replacement.ChipType) ||
+				    !devChip.TryGetSubChipByID(original.LinkedBusPairID, out var end) ||
+				    end.ChipType != ChipTypeHelper.GetCorrespondingBusTerminusType(original.ChipType) ||
+				    end.LinkedBusPairID != original.ID) return false;
+				var type = ChipTypeHelper.GetCorrespondingBusTerminusType(replacement.ChipType);
+				var name = ChipTypeHelper.GetName(type);
+				if (!Project.ActiveProject.chipLibrary.TryGetChipDescription(name, out var definition)) return false;
+				var desc = DescriptionCreator.CreateSubChipDescription(end);
+				desc.Name = name;
+				var terminus = new SubChipInstance(definition,desc);
+				replacement.SetLinkedBusPair(terminus);
+				terminus.SetLinkedBusPair(replacement);
+				Project.ActiveProject.controller.CancelEverything();
+				var pair = new BusAction(devChip,original,end,replacement,terminus);
+				pair.Trigger(false,devChip);
+				RecordUndoAction(pair);
+				return true;
+			}
 
 			var action = new ReplaceAction
 			{
@@ -204,6 +228,10 @@ namespace DLS.Game
 				if (action is MoveUndoAction move)
 				{
 					move.Trigger(undo, devChip);
+				}
+				else if (action is BusAction bus)
+				{
+					bus.Trigger(undo, devChip);
 				}
 				else if (action is ReplaceAction replace)
 				{
@@ -300,6 +328,52 @@ namespace DLS.Game
 					if (createFlags[i]) devChip.AddWire(res.loadedWire, false, i);
 					else devChip.Wires[i] = res.loadedWire;
 				}
+			}
+		}
+
+		sealed class BusAction : UndoAction
+		{
+			readonly SubChipDescription[] before, after;
+			readonly FullWireState wires;
+			readonly WireDescription[] lines;
+
+			internal BusAction(DevChipInstance dev, SubChipInstance origin, SubChipInstance end,
+				SubChipInstance replacement, SubChipInstance terminus)
+			{
+				before = new[] { DescriptionCreator.CreateSubChipDescription(origin), DescriptionCreator.CreateSubChipDescription(end) };
+				after = new[] { DescriptionCreator.CreateSubChipDescription(replacement), DescriptionCreator.CreateSubChipDescription(terminus) };
+				var attached = new HashSet<WireInstance>();
+				dev.GetWiresAttachedToElement(origin.ID,attached);
+				dev.GetWiresAttachedToElement(end.ID,attached);
+				wires = CreateFullWireState(dev,attached);
+				if (origin.ChipType == replacement.ChipType) return;
+				// Changing width invalidates every external branch. The bus
+				// line itself is a connection between two matching new pins.
+				lines = dev.Wires.Where(w => attached.Contains(w) && w.IsBusWire).Select(w =>
+				{
+					var line = DescriptionCreator.CreateWireDescription(w);
+					line.SourcePinAddress = replacement.OutputPins[0].Address;
+					line.TargetPinAddress = terminus.InputPins[0].Address;
+					return line;
+				}).ToArray();
+			}
+
+			internal void Trigger(bool undo, DevChipInstance dev)
+			{
+				var target = undo ? before : after;
+				var pair = target.Select(d => new SubChipInstance(Project.ActiveProject.chipLibrary.GetChipDescription(d.Name),d)).ToArray();
+				var current = target.Select(d => dev.GetSubchips().Single(c => c.ID==d.ID)).ToArray();
+				// Delete branches before their line to avoid cascading removal
+				// while enumerating the same wire list.
+				var attached = new HashSet<WireInstance>();
+				foreach (var chip in current) dev.GetWiresAttachedToElement(chip.ID,attached);
+				foreach (var wire in attached.OrderBy(w => w.IsBusWire)) dev.DeleteWire(wire);
+				foreach (var chip in current) dev.DeleteSubChip(chip);
+				foreach (var chip in pair) dev.AddNewSubChip(chip,false);
+				if (undo || lines == null) wires.Restore(dev);
+				else foreach (var line in lines)
+					dev.AddWire(new WireInstance(new WireInstance.ConnectionInfo { pin=pair[0].OutputPins[0] },
+						new WireInstance.ConnectionInfo { pin=pair[1].InputPins[0] },line.Points,dev.Wires.Count),false);
 			}
 		}
 

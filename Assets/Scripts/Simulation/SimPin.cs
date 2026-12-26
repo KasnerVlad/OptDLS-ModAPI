@@ -2,7 +2,7 @@ using System;
 
 namespace DLS.Simulation
 {
-	public class SimPin
+	public partial class SimPin
 	{
 		public readonly int ID;
 		public readonly SimChip parentChip;

@@ -127,7 +127,44 @@ namespace DLS.Simulation
         internal int AddVertex()
         {
             Count++;
-            return vacant.Count!=0 ? vacant.Pop() : highWater++;
+            if(vacant.Count==0) return highWater++;
+            int id=vacant.Pop();
+            // A retired section may still have internal rows in the shared
+            // image. Give a reused ID empty rows before exposing it again.
+            if(id<image.Forward.Length)
+            {
+                if(image.Forward[id].Count!=0) Writable(id,false).Clear();
+                if(image.Offsets[id]!=image.Offsets[id+1]) Writable(id,true).Clear();
+            }
+            Relabel(id,id);
+            return id;
+        }
+
+        // Once the cut has no crossing edges, every SCC inside it can be
+        // retired as a unit. Avoid splitting cycles that are all going away.
+        internal bool RemoveDetached(HashSet<int> ids)
+        {
+            foreach(int id in ids)
+            {
+                var row=Targets(id);
+                if(row!=null) foreach(int to in row) if(!ids.Contains(to)) return false;
+                if(reverse.TryGetValue(id,out var incoming))
+                {
+                    foreach(int from in incoming) if(!ids.Contains(from)) return false;
+                }
+                else if(id<image.Forward.Length)
+                    for(int i=image.Offsets[id];i<image.Offsets[id+1];i++)
+                        if(!ids.Contains(image.Reverse[i])) return false;
+            }
+            foreach(int id in ids)
+            {
+                if(ComponentOf(id)==id) Count--;
+                component.Remove(id);
+                forward.Remove(id);
+                reverse.Remove(id);
+                vacant.Push(id);
+            }
+            return true;
         }
 
         internal bool RemoveVertex(int id)
@@ -209,7 +246,6 @@ namespace DLS.Simulation
         // A verified flat plan can retain its queue marks. Other plans use
         // the ordered tick to rebuild readiness and reschedule timers.
         internal int SectionsAdded, SectionsRemoved, LastReused;
-        bool spareHasReferences;
 #if SIM_TEST || UNITY_EDITOR
         internal long OrderedMoves,OrderedGrowth,RetainedSections;
         internal long OrderedTimerWakes;
@@ -259,9 +295,9 @@ namespace DLS.Simulation
 #endif
         // Inspect only the changed range. Reallocate a category once if it
         // gains or loses members, even for a subtree with many clocks.
-        void UpdateSectionLists(Op[] ops,int start,int count,bool insert)
+        void UpdateSectionLists(Ranks ops,int start,int count,bool insert)
         {
-            var changed=new ArraySegment<Op>(ops,start,count);
+            var changed=ops.Range(start,count);
             void Patch<T>(ref T[] entries,IEnumerable<T> delta)
             {
                 var items=delta.ToArray();
@@ -285,50 +321,80 @@ namespace DLS.Simulation
             Patch(ref recurrent,changed.Where(o=>o.RequiresTick || o.Write.Any(p=>p.DrivesConflict)));
         }
 
+        // The next ordered pass takes place after publishing every child
+        // batch. Rebuild its self-feedback preview against that final order.
+        bool rebuildOrder;
+        void InvalidateOrder()
+        {
+            if(rebuildOrder) return;
+            BeforeQueueReset();
+            DetachSignals();
+            aliases.Clear();
+            timerRanks=null;
+            rebuildOrder=true;
+            ResetStableWires();
+        }
+
+        void IncludeCallbacks(EventPlan section)
+        {
+            if(section.noCallbacks) return;
+            noCallbacks=false;
+            callbackCount+=section.callbackCount;
+            orderedCallbacks+=section.orderedCallbacks;
+            OrderedExtension=orderedCallbacks!=0;
+            if(snapshot) indexed=false;
+            ResetStableWires();
+        }
+
         internal bool TrySection(SimChip owner,SimChip added,int removed)
         {
             if(snapshot) return TrySnapshotSection(owner,added,removed);
-            if(!LocalEnabled || owner!=root || Graph==null || order!=null ||
-               !noCallbacks || single!=null || !code[0].Boundary || root.Exit!=codeCount-1) return false;
+            if(!LocalEnabled || owner!=root || Graph==null || single!=null || !code[0].Boundary || root.Exit!=codeCount-1) return false;
             var child=added ?? root.TryGetSubChipFromID(removed).chip;
             if(child==null || child.InputPins.Any(p=>p.numInputConnections!=0) ||
                child.OutputPins.Any(p=>p.ConnectedTargetPins.Length!=0)) return false;
 
             using var section=added==null ? null : new EventPlan(child,false,section:true);
-            if(section!=null && (section.order!=null ||
-               section.code.Any(o=>o.Chip.Template?.Extension!=null))) return false;
             int at=added==null ? child.Entry : root.Exit;
             if(added==null && ((uint)at>=codeCount || code[at].Chip!=child)) return false;
             int drop=added!=null ? 0 : code[at].Boundary ? child.Exit-at+1 : 1;
             int insert=section?.code.Length??0;
             int count=checked(codeCount-drop+insert);
-            bool keepOrder=CanKeepSectionOrder(section,at);
+            if(section!=null) IncludeCallbacks(section);
+            if(order!=null || section?.order!=null) InvalidateOrder();
+            if(added==null && (scattered || code[at].Boundary || code[root.Exit-1].Boundary && at<root.Exit-1))
+            {
+                if(!DropOrderedTrees(new List<SimChip> { child })) return false;
+                root.RemoveSubChip(removed);
+                LastReused=codeCount;
+                Components=Graph.Count;
+                SectionsRemoved++;
+                LocalChanges++;
+                Mixed=null;
+                ResetStableWires();
+                EditFallback=null;
+                return true;
+            }
+            bool keepOrder=!scattered && !rebuildOrder && noCallbacks && CanKeepSectionOrder(section,at);
+            // Moving the exit or the last flat child does not require
+            // clearing the calendar, even if the next tick must pick an order.
+            if(!rebuildOrder)
+            {
+                // An append moves only the exit. A flat removal can also
+                // move the last child into the vacant execution rank.
+                RememberWork(code[root.Exit]);
+                if(added==null) { RememberWork(code[at]); RememberWork(code[root.Exit-1]); }
+            }
             LastReused=codeCount-drop;
             if(added!=null)
             {
-                // Append before the root exit. Only a capacity change needs
-                // to copy the existing prefix. Reindex fills spare from scratch.
-                if(count>code.Length)
-                {
-                    int capacity=OrderedCapacityFor(count);
-                    var expanded=new Op[capacity];
-                    var scratch=new Op[capacity];
-                    Array.Copy(code,expanded,at);
-                    expanded[count-1]=code[at];
-                    code=expanded;
-                    spare=scratch;
-                    spareHasReferences=false;
-#if SIM_TEST || UNITY_EDITOR
-                    OrderedGrowth++;
-                    OrderedMoves+=at;
-#endif
-                }
-                else code[count-1]=code[at];
+                GrowRanks(count);
+                code[count-1]=code[at];
 #if SIM_TEST || UNITY_EDITOR
                 OrderedMoves++;
 #endif
                 foreach(var op in section.code) op.GraphId=Graph.AddVertex();
-                section.code.CopyTo(code,at);
+                for(int i=0;i<insert;i++) code[at+i]=section.code[i];
                 UpdateSectionLists(code,at,insert,true);
                 native.AddRange(section.native);
                 section.native.Clear();
@@ -353,6 +419,7 @@ namespace DLS.Simulation
                 for(int i=at;i<at+drop;i++)
                 {
                     var op=code[i];
+                    RetireCallback(op);
                     if(op.Native!=null)
                     {
                         native.Remove(op.Native);
@@ -381,10 +448,9 @@ namespace DLS.Simulation
             if(added!=null)
                 for(int i=at;i<at+insert;i++)
                     if(!code[i].Boundary) Graph.Replace(code[i].GraphId,Destinations(code[i]));
-            PrepareOrderedQueues(count,keepOrder,at,added!=null);
+            PrepareOrderedQueues(count,!rebuildOrder,at,added!=null);
             Components=Graph.Count;
-            upstream=null;
-            Mixed=null;
+            if(!keepOrder || Mixed!=null && !Mixed.TrySection(child,added!=null)) Mixed=null;
             if(keepOrder)
             {
                 KeepSectionOrder(at,added!=null);
@@ -414,30 +480,28 @@ namespace DLS.Simulation
                     moved=remaining;
                     break;
                 }
-            if(moved!=0) Array.Copy(code,from,code,at,moved);
+            for(int i=0;i<moved;i++) code[at+i]=code[from+i];
             code[count-1]=code[codeCount-1];
-            Array.Clear(code,count,drop);
-            // A local tick may never swap buffers again. Release references
-            // left by the last full permutation, including interior slots.
-            if(spareHasReferences)
-            {
-                Array.Clear(spare,0,codeCount);
-                spareHasReferences=false;
-            }
+            code.Clear(count,drop);
 #if SIM_TEST || UNITY_EDITOR
             OrderedMoves+=moved+1;
 #endif
             return moved;
         }
 
+        void GrowRanks(int count)
+        {
+            if(count<=code.Length) return;
+            int capacity=OrderedCapacityFor(count);
+            spare.Grow(capacity);
+            code.Grow(capacity);
+#if SIM_TEST || UNITY_EDITOR
+            OrderedGrowth++;
+#endif
+        }
+
         int OrderedCapacityFor(int count) =>
             checked((Math.Max(count,current.Layout.Count+current.Layout.Count/4)+63)&~63);
-
-        static void CopyMarks(DLS.Kernel.Tree64 source,DLS.Kernel.Tree64 target)
-        {
-            for(int rank=source.FirstRank();rank>=0;rank=source.FirstAtOrAfter(rank+1))
-                target.Mark(rank);
-        }
 
         static void MoveSectionMarks(DLS.Kernel.Tree64 queue,int at,int exit,bool adding)
         {
@@ -452,10 +516,10 @@ namespace DLS.Simulation
             if(queue.Unmark(exit+1)) queue.Mark(exit);
         }
 
-        void PrepareOrderedQueues(int count,bool keepOrder,int at,bool adding)
+        void PrepareOrderedQueues(int count,bool keepSchedule,int at,bool adding)
         {
-            if(count>current.Layout.Count) GrowOrderedQueues(count,keepOrder);
-            if(keepOrder)
+            if(count>current.Layout.Count) GrowOrderedQueues(count);
+            if(keepSchedule)
             {
                 MoveSectionMarks(current,at,count-1,adding);
                 MoveSectionMarks(next,at,count-1,adding);
@@ -465,46 +529,23 @@ namespace DLS.Simulation
             }
             else
             {
+                if(journal!=null) journal.moved=true;
                 if(!current.Empty) current.MarkPrefix(0);
                 if(!next.Empty) next.MarkPrefix(0);
                 calendar.Clear();
             }
         }
 
-        void GrowOrderedQueues(int count,bool keepOrder)
+        void GrowOrderedQueues(int count)
         {
             int capacity=OrderedCapacityFor(count);
             var layout=new DLS.Kernel.Tree64Layout(capacity);
-            var live=new DLS.Kernel.Tree64(layout);
-            DLS.Kernel.Tree64 later=null;
-            DLS.Kernel.Calendar timers=null;
-            try
-            {
-                later=new DLS.Kernel.Tree64(layout);
-                timers=new DLS.Kernel.Calendar(capacity);
-                if(keepOrder)
-                {
-                    CopyMarks(current,live);
-                    CopyMarks(next,later);
-                    calendar.CopyActiveTo(timers);
-                }
-                // LocalOrder may be enabled by a later self-wire. Its staging
-                // buffer must accommodate every newly added operation.
-                Array.Resize(ref buffer,capacity);
-            }
-            catch
-            {
-                live.Dispose();
-                later?.Dispose();
-                timers?.Dispose();
-                throw;
-            }
-            current.Dispose();
-            next.Dispose();
-            calendar.Dispose();
-            current=live;
-            next=later;
-            calendar=timers;
+            // The optional self-feedback preview needs a scratch buffer,
+            // but no pending work needs to be replayed when it grows.
+            if(order!=null || rebuildOrder) Array.Resize(ref buffer,capacity);
+            calendar.Grow(capacity);
+            next.Grow(layout);
+            current.Grow(layout);
         }
 
         static readonly bool EditSnapshotSections=Array.IndexOf(Environment.GetCommandLineArgs(),"-rebuildSnapshotSections")<0;
@@ -518,7 +559,7 @@ namespace DLS.Simulation
                child.OutputPins.Any(p=>p.ConnectedTargetPins.Length!=0)) return false;
 
             using var section=added==null ? null : new EventPlan(child,true,section:true);
-            if(section!=null && section.code.Any(o=>o.Chip.Template?.Extension!=null)) return false;
+            if(section!=null) IncludeCallbacks(section);
 
             if(tail==null)
             {
@@ -530,8 +571,8 @@ namespace DLS.Simulation
             if(section!=null)
             {
                 LastReused=Count;
-                InsertSnapshotTree(section);
                 root.AddSubChip(child);
+                InsertSnapshotTree(section);
                 SectionsAdded++;
             }
             else
@@ -552,8 +593,8 @@ namespace DLS.Simulation
         // Connected pins must first go through the ordinary wire deletion path.
         internal bool TryPort(SimChip chip,SimPin added,int removed)
         {
-            if(!LocalEnabled || chip!=root || single!=null || OrderedExtension || order!=null ||
-               codeCount<2 || ReferenceEquals(root.InputPins,root.OutputPins)) return false;
+            if(!LocalEnabled || chip!=root || single!=null ||
+               codeCount<2) return false;
             var entry=SnapshotAt(root.Entry);
             if(entry==null || !entry.Boundary || entry.Chip!=root || entry.Write!=root.InputPins) return false;
             var exit=SnapshotAt(root.Exit);
@@ -578,36 +619,26 @@ namespace DLS.Simulation
             return true;
         }
 
-        // The reverse index is needed only for structural edits that cross
-        // custom-chip boundaries. Ordinary delivery never walks it.
-        Dictionary<SimPin,List<(Op writer,SimPin output)>> upstream;
+        Op SourceOperation(SimPin output)
+        {
+            var entry=code[output.parentChip.Entry];
+            return entry.Boundary && !output.isInput ? code[output.parentChip.Exit] : entry;
+        }
+
         HashSet<Op> Writers(Op producer,SimPin source)
         {
             var found=new HashSet<Op>();
             if(!producer.Boundary) { found.Add(producer); return found; }
             if(producer.Chip==root) return found;
-            if(upstream==null)
-            {
-                upstream=new Dictionary<SimPin,List<(Op,SimPin)>>();
-                foreach(var op in ActiveCode)
-                foreach(var pin in op.Write)
-                foreach(var target in pin.ConnectedTargetPins)
-                {
-                    if(!code[target.Consumer].Boundary) continue;
-                    if(!upstream.TryGetValue(target,out var list)) upstream[target]=list=new List<(Op,SimPin)>();
-                    list.Add((op,pin));
-                }
-            }
             var seen=new HashSet<SimPin>();
-            var work=new Stack<SimPin>();
-            work.Push(source);
-            while(work.Count>0)
+            var work=new List<SimPin> { source };
+            for(int i=0;i<work.Count;i++)
             {
-                var pin=work.Pop();
-                if(!seen.Add(pin) || !upstream.TryGetValue(pin,out var producers)) continue;
-                foreach(var pair in producers)
-                    if(pair.writer.Boundary) work.Push(pair.output);
-                    else found.Add(pair.writer);
+                var pin=work[i];
+                if(!seen.Add(pin)) continue;
+                var writer=SourceOperation(pin);
+                if(writer.Boundary) pin.CollectSources(work);
+                else found.Add(writer);
             }
             return found;
         }
@@ -662,7 +693,7 @@ namespace DLS.Simulation
         // ranks fixed, even when a long unrelated branch lies between them.
         bool ReorderSnapshotRoutes(int writer,int reader)
         {
-            if(!noCallbacks || commitCount!=0 || reader==writer) return false;
+            if(commitCount!=0 || reader==writer) return false;
             var before=new HashSet<int>();
             var after=new HashSet<int>();
             var work=new Stack<int>();
@@ -722,6 +753,7 @@ namespace DLS.Simulation
             foreach(int rank in ranks)
             {
                 var op=SnapshotAt(rank);
+                RememberWork(op);
                 if(op.Stage) return false;
                 bool extra=rank>=code.Length;
                 if((extra ? tail.Timers.Deadline(rank-tail.Start) : calendar.Deadline(op.TimerId))>=0) return false;
@@ -774,7 +806,7 @@ namespace DLS.Simulation
 
         bool EditSnapshotConflict(SimChip owner,SimPin input,SimPin output,PinAddress from,PinAddress to,int writer,bool adding)
         {
-            if(!splitResolvers || !EditSnapshotBuses || !noCallbacks || commitCount!=0 || input.Driver!=null) return false;
+            if(!splitResolvers || !EditSnapshotBuses || commitCount!=0 || input.Driver!=null) return false;
             int count=input.numInputConnections;
             ResolverOp resolver=null;
             var sources=new List<SimPin>(count+1);
@@ -797,7 +829,7 @@ namespace DLS.Simulation
                 if(!SnapshotAt(reader).Stage && !SnapshotAt(writer).Stage && writer>=reader &&
                    !ReorderSnapshotRoutes(writer,reader)) return false;
                 // Slot order follows definition traversal, including port order.
-                int pos=sources.FindIndex(p=>output.Resolver<p.Resolver);
+                int pos=sources.FindIndex(p=>choiceIndex==null ? output.Resolver<p.Resolver : PinOrder(output,p)<0);
                 sources.Insert(pos<0 ? sources.Count : pos,output);
             }
             else if(!sources.Remove(output)) return false;
@@ -805,7 +837,7 @@ namespace DLS.Simulation
             if(resolver==null)
             {
                 resolver=new ResolverOp { Resolve=input, Write=new[]{input} };
-                InsertResolver(resolver,PrecedingResolver(input.Resolver));
+                InsertResolver(resolver,PrecedingResolver(input));
                 ResolverAdds++;
             }
             else if(sources.Count==1)
@@ -820,6 +852,7 @@ namespace DLS.Simulation
             else owner.RemoveConnection(from,to);
             if(resolver==null)
             {
+                EditTransaction.Current?.Save(sources[0]);
                 input.SnapshotSource=sources[0];
                 sources[0].Sent=false;
                 MarkSnapshot(SnapshotSourceRank(input.SnapshotSource));
@@ -846,7 +879,7 @@ namespace DLS.Simulation
         internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding)
         {
             bool Reject(string reason) { EditFallback=reason; return false; }
-            if(LocalEnabled && snapshot && !OrderedExtension && single==null)
+            if(LocalEnabled && snapshot && single==null)
             {
                 var input=chip.GetSimPinFromAddressWithChip(to).pin;
                 var output=chip.GetSimPinFromAddressWithChip(from).pin;
@@ -856,7 +889,7 @@ namespace DLS.Simulation
                     (output.parentChip==root && output.isInput && candidate.Write==root.InputPins ||
                      Array.IndexOf(candidate.Write,output)>=0);
                 if((uint)writer>=SnapshotLimit || !WritesOutput(SnapshotAt(writer)))
-                    writer=Array.FindIndex(code,WritesOutput);
+                    writer=Array.FindIndex(code.Initial,WritesOutput);
                 if(output.isInput==(output.parentChip==chip) && input.isInput==(input.parentChip!=chip) &&
                     input.numInputConnections>=(adding?0:1) && (uint)writer<SnapshotLimit &&
                     SnapshotAt(input.Consumer).Chip==input.parentChip &&
@@ -881,15 +914,14 @@ namespace DLS.Simulation
                 }
             }
             if(!LocalEnabled || snapshot || Graph==null || chip!=root ||
-               codeCount<2 || !code[0].Boundary || OrderedExtension)
+               codeCount<2 || !code[0].Boundary)
                 return Reject("order, snapshot, opaque or collapsed root");
             var source=chip.GetSimPinFromAddressWithChip(from).pin;
             var target=chip.GetSimPinFromAddressWithChip(to).pin;
-            var producer=source.parentChip==root?code[0]:code[source.parentChip.Entry];
+            var producer=SourceOperation(source);
             var consumer=code[target.Consumer];
             bool self=source.parentChip==target.parentChip && source.parentChip!=root;
             bool nested=producer.Boundary && source.parentChip!=root || consumer.Boundary && target.parentChip!=root;
-            if(self && nested) return Reject("self-wire across a boundary");
             var writers=nested?Writers(producer,source):null;
             if(!adding && !source.ConnectedTargetPins.Contains(target)) return Reject("missing route");
             int before=target.numInputConnections;
@@ -899,7 +931,6 @@ namespace DLS.Simulation
             if(target.numInputConnections==before) return Reject("rejected route");
             if(nested)
             {
-                upstream=null;
                 foreach(var op in writers) Graph.Replace(op.GraphId,Destinations(op));
                 Components=Graph.Count;
             }
@@ -913,19 +944,17 @@ namespace DLS.Simulation
             }
             // A transition to or from multiple drivers changes the scheduled
             // delivery set. Existing logic blocks, RAM and pin objects survive.
-            if(before>1 || target.numInputConnections>1) RefreshConflictDrivers();
-            if(self || order!=null)
+            if(before>1 || target.numInputConnections>1)
             {
-                // Recreate the ordering preview, keeping existing operation IDs
-                // and queued timers. No stale shared pin crosses a new loop.
-                DetachSignals();
-                aliases.Clear();
-                if(timerRanks==null) timerRanks=Enumerable.Range(0,codeCount).ToArray();
-                root.Template=null;
-                order=new LocalOrder(this);
+                var affected=new HashSet<SimPin> { source };
+                target.CollectSources(affected);
+                RefreshConflictDrivers(affected);
             }
+            if(self || order!=null) InvalidateOrder();
+            RememberWork(producer);
+            RememberWork(consumer);
             TrackStableWire(source,target,producer,consumer,adding);
-            Mixed=null;
+            if(!wirePending || Mixed!=null && !Mixed.TryWire(source,target,adding)) Mixed=null;
             LocalChanges++;
             EditFallback=null;
             return true;

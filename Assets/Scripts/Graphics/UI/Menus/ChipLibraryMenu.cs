@@ -53,6 +53,7 @@ namespace DLS.Graphics
 		static bool isScrolling;
 		static string chipToOpenName;
 		static bool wasOpenedThisFrame;
+		static bool deletionFailed;
 
 		static readonly Color deleteColWarningHigh = new(0.95f, 0.35f, 0.35f);
 		static readonly Color deleteColWarningMedium = new(1f, 0.75f, 0.2f);
@@ -67,6 +68,30 @@ namespace DLS.Graphics
 		public static void DrawMenu()
 		{
 			MenuHelper.DrawBackgroundOverlay();
+			if(project.DeletingChip)
+			{
+				try
+				{
+					if(!project.FinishChipDeletion())
+					{
+						UI.DrawText("Updating chip library...",ActiveUITheme.FontRegular,ActiveUITheme.FontSizeRegular,
+							UI.Centre,Anchor.Centre,Color.white);
+						return;
+					}
+					if(selectedCollectionIndex>=0)
+						selectedChipInCollectionIndex=Mathf.Min(selectedChipInCollectionIndex,collections[selectedCollectionIndex].Chips.Count-1);
+					selectedStarredItemIndex=Mathf.Min(selectedStarredItemIndex,project.description.StarredList.Count-1);
+				}
+				catch(System.Exception e) { Debug.LogException(e); deletionFailed=true; }
+			}
+			if(deletionFailed)
+			{
+				UI.DrawText("Chip deletion failed. Check the log.",ActiveUITheme.FontRegular,ActiveUITheme.FontSizeRegular,
+					UI.Centre,Anchor.Centre,deleteColWarningHigh);
+				if(UI.Button("OK",ActiveUITheme.ButtonTheme,UI.Centre+Vector2.down*3,new Vector2(8,0),true,false,true,Anchor.Centre)
+					|| KeyboardShortcuts.CancelShortcutTriggered) deletionFailed=false;
+				return;
+			}
 			Vector2 panelEdgePadding = new(3.25f, 2.6f);
 
 			const float interPanelSpacing = 1.5f;
@@ -96,6 +121,7 @@ namespace DLS.Graphics
 				DrawSelectedItemPanel(panelCTopLeft, panelSizeC);
 			}
 
+			if (project.DeletingChip || deletionFailed) return;
 			if (KeyboardShortcuts.CancelShortcutTriggered || (KeyboardShortcuts.LibraryShortcutTriggered && !wasOpenedThisFrame))
 			{
 				if (popupHasFocus) ResetPopupState();
@@ -472,19 +498,11 @@ namespace DLS.Graphics
 						{
 							if (isConfirmingChipDeletion)
 							{
-								if (selectedCollectionIndex != -1) // deleting from collection
-								{
-									ChipCollection collection = collections[selectedCollectionIndex];
-									string chipName = collection.Chips[selectedChipInCollectionIndex];
-									project.DeleteChip(chipName);
-									selectedChipInCollectionIndex = Mathf.Min(selectedChipInCollectionIndex, collection.Chips.Count - 1);
-								}
-								else // deleting chip
-								{
-									string chipName = project.description.StarredList[selectedStarredItemIndex].Name;
-									project.DeleteChip(chipName);
-									selectedStarredItemIndex = Mathf.Min(selectedStarredItemIndex, project.description.StarredList.Count - 1);
-								}
+								string chipName=selectedCollectionIndex!=-1
+									? collections[selectedCollectionIndex].Chips[selectedChipInCollectionIndex]
+									: project.description.StarredList[selectedStarredItemIndex].Name;
+								try { project.BeginChipDeletion(chipName); }
+								catch(System.Exception e) { Debug.LogException(e); deletionFailed=true; }
 							}
 							else if (isConfirmingCollectionDeletion)
 							{
@@ -590,6 +608,7 @@ namespace DLS.Graphics
 		public static void OnMenuOpened()
 		{
 			wasOpenedThisFrame = true;
+			deletionFailed=false;
 			//Debug.Log("Overriding chip collections with defaults");
 			//Project.ActiveProject.description.ChipCollections = new(Main.CreateDefaultChipCollections());
 

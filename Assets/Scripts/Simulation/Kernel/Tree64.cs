@@ -1,10 +1,29 @@
 using System;
 using Unity.Mathematics;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Unity.Collections;
 
+[assembly: InternalsVisibleTo("DLS")]
+
 namespace DLS.Kernel
 {
+    // A directory may grow, but references to allocated pages stay valid.
+    // Reserving capacity does not enumerate live marks or scheduled timers.
+    internal sealed class Pages<T>
+    {
+        readonly List<T[]> pages=new();
+        internal void Reserve(int count)
+        {
+            while((long)pages.Count*64<count) pages.Add(new T[64]);
+        }
+        internal ref T this[int index] => ref pages[index>>6][index&63];
+        internal void Clear()
+        {
+            foreach(var page in pages) Array.Clear(page,0,page.Length);
+        }
+    }
+
     public sealed class Tree64Layout
     {
         public readonly int Count, Size;
@@ -36,23 +55,71 @@ namespace DLS.Kernel
 
     public sealed class Tree64 : IDisposable
     {
-        public readonly Tree64Layout Layout;
+        public Tree64Layout Layout;
         NativeArray<ulong> words;
         public static int Live { get; private set; }
         // In a one-level tree the single word is also the root. Keep it inline
         // so mark/take never cross a NativeArray boundary for a small plan.
-        readonly bool single;
+        bool single;
+        readonly Tree64Layout initial;
+        Pages<ulong>[] overflow;
         ulong leafWord;
-        public bool Empty => single ? leafWord==0 : words[words.Length-1]==0;
+        public bool Empty => single ? leafWord==0 : Read(Layout.Lengths.Length-1,0)==0;
+
+        // Original offsets stay fixed even when an additional root level
+        // is required. Only the suffix of each level needs new storage.
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        ulong Read(int level,int index)
+        {
+            if(overflow==null) return words[Layout.Offsets[level]+index];
+            int n=level<initial.Lengths.Length ? initial.Lengths[level] : 0;
+            return index<n ? words[initial.Offsets[level]+index] : overflow[level][index-n];
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        void Write(int level,int index,ulong value)
+        {
+            if(overflow==null) { words[Layout.Offsets[level]+index]=value; return; }
+            int n=level<initial.Lengths.Length ? initial.Lengths[level] : 0;
+            if(index<n) words[initial.Offsets[level]+index]=value;
+            else overflow[level][index-n]=value;
+        }
+
+        internal void Grow(Tree64Layout layout)
+        {
+            if(layout.Count<=Layout.Count) return;
+            if(layout.Count<=64) { Layout=layout; return; }
+            bool occupied=!Empty;
+            int depth=Layout.Lengths.Length;
+            var extension=overflow;
+            Array.Resize(ref extension,layout.Lengths.Length);
+            for(int i=0;i<extension.Length;i++)
+            {
+                int n=i<initial.Lengths.Length ? initial.Lengths[i] : 0;
+                if(layout.Lengths[i]>n)
+                    (extension[i]??=new Pages<ulong>()).Reserve(layout.Lengths[i]-n);
+            }
+            overflow=extension;
+            Layout=layout;
+            if(single)
+            {
+                single=false;
+                Write(0,0,leafWord);
+                leafWord=0;
+            }
+            if(occupied) for(int i=depth;i<extension.Length;i++) Write(i,0,1);
+        }
 
         public Tree64(Tree64Layout layout)
         {
             Layout = layout;
+            initial=layout.Count<=64 ? EmptyLayout : layout;
             single = layout.Count<=64;
             if(!single) words = new NativeArray<ulong>(layout.Size,Allocator.Persistent);
             Live++;
         }
 
+        static readonly Tree64Layout EmptyLayout=new(0);
         bool disposed;
         public void Dispose()
         {
@@ -78,9 +145,9 @@ namespace DLS.Kernel
             if (single) { leafWord=Layout.Tails[0]; return; }
             for(int level=0;level<Layout.Offsets.Length;level++)
             {
-                int start=Layout.Offsets[level], last=start+Layout.Lengths[level]-1;
-                for(int i=start;i<last;i++) words[i]=ulong.MaxValue;
-                words[last]=Layout.Tails[level];
+                int last=Layout.Lengths[level]-1;
+                for(int i=0;i<last;i++) Write(level,i,ulong.MaxValue);
+                Write(level,last,Layout.Tails[level]);
             }
         }
 
@@ -97,25 +164,24 @@ namespace DLS.Kernel
             }
             for(int level=0;level<Layout.Offsets.Length;level++)
             {
-                int at=Layout.Offsets[level];
+                int at=0;
                 int end=at+Layout.Lengths[level];
                 int whole=at+(count>>6);
-                for(;at<whole;at++) words[at]=ulong.MaxValue;
+                for(;at<whole;at++) Write(level,at,ulong.MaxValue);
                 int bits=count&63;
-                if(bits!=0) words[at++]=ulong.MaxValue>>(64-bits);
-                for(;at<end;at++) words[at]=0;
+                if(bits!=0) Write(level,at++,ulong.MaxValue>>(64-bits));
+                for(;at<end;at++) Write(level,at,0);
                 count=(count>>6)+(bits==0 ? 0 : 1);
             }
         }
 
         void MarkLevels(int rank)
         {
-            int[] offsets = Layout.Offsets;
-            for (int i=0;i<offsets.Length;i++)
+            for (int level=0;level<Layout.Lengths.Length;level++)
             {
-                int at = offsets[i]+(rank>>6);
-                ulong old = words[at];
-                words[at] = old | 1UL << (rank & 63);
+                int at=rank>>6;
+                ulong old=Read(level,at);
+                Write(level,at,old | 1UL << (rank & 63));
                 if (old != 0) break;
                 rank >>= 6;
             }
@@ -123,7 +189,7 @@ namespace DLS.Kernel
 
         public static int FirstBit(ulong bits) => math.tzcnt(bits);
 
-        public bool Contains(int rank) => ((single ? leafWord : words[rank>>6]) & (1UL<<(rank&63)))!=0;
+        public bool Contains(int rank) => ((single ? leafWord : Read(0,rank>>6)) & (1UL<<(rank&63)))!=0;
 
         // A structural edit may reassign a sparse subset of ranks. Remove
         // exactly the requested bit without consuming another ready operation.
@@ -138,9 +204,9 @@ namespace DLS.Kernel
                 return present;
             }
             int leaf=rank>>6;
-            ulong word=words[leaf];
+            ulong word=Read(0,leaf);
             if((word & bit)==0) return false;
-            words[leaf]=word &= ~bit;
+            Write(0,leaf,word &= ~bit);
             if(word==0) ClearParents(leaf);
             return true;
         }
@@ -151,7 +217,7 @@ namespace DLS.Kernel
             if (Empty) return -1;
             int index = 0;
             for (int level=Layout.Offsets.Length-1;level>0;level--)
-                index = (index<<6) + math.tzcnt(words[Layout.Offsets[level]+index]);
+                index = (index<<6) + math.tzcnt(Read(level,index));
             return index;
         }
 
@@ -159,7 +225,7 @@ namespace DLS.Kernel
         public int FirstRank()
         {
             int chunk=FirstChunk();
-            return chunk<0 ? -1 : (chunk<<6)+FirstBit(single ? leafWord : words[chunk]);
+            return chunk<0 ? -1 : (chunk<<6)+FirstBit(single ? leafWord : Read(0,chunk));
         }
 
         // Skip the exhausted suffix of each word via its parent, then
@@ -176,12 +242,12 @@ namespace DLS.Kernel
             {
                 int word=rank>>6;
                 if(word>=Layout.Lengths[level]) return -1;
-                ulong bits=words[Layout.Offsets[level]+word] & (ulong.MaxValue<<(rank&63));
+                ulong bits=Read(level,word) & (ulong.MaxValue<<(rank&63));
                 if(bits!=0)
                 {
                     int index=(word<<6)+FirstBit(bits);
                     while(level>0)
-                        index=(index<<6)+FirstBit(words[Layout.Offsets[--level]+index]);
+                        index=(index<<6)+FirstBit(Read(--level,index));
                     return index;
                 }
                 rank=word+1;
@@ -189,21 +255,21 @@ namespace DLS.Kernel
             return -1;
         }
 
-        public bool Full(int chunk) => single ? leafWord==Layout.Tails[0] : words[chunk] ==
+        public bool Full(int chunk) => single ? leafWord==Layout.Tails[0] : Read(0,chunk) ==
             (chunk == Layout.Lengths[0]-1 ? Layout.Tails[0] : ulong.MaxValue);
 
-        public bool Pending(int chunk) => single ? leafWord!=0 : words[chunk] != 0;
+        public bool Pending(int chunk) => single ? leafWord!=0 : Read(0,chunk) != 0;
 
         // Transfer a whole leaf to the consumer. The caller owns every bit
         // returned, including bits it has not yet processed.
         public ulong TakeChunk(int chunk)
         {
             if (Layout.Count==0 || (uint)chunk >= Layout.Lengths[0]) throw new ArgumentOutOfRangeException(nameof(chunk));
-            ulong mask=single ? leafWord : words[chunk];
+            ulong mask=single ? leafWord : Read(0,chunk);
             if(single) leafWord=0;
             else if(mask!=0)
             {
-                words[chunk]=0;
+                Write(0,chunk,0);
                 ClearParents(chunk);
             }
             return mask;
@@ -222,9 +288,9 @@ namespace DLS.Kernel
 
         int TakeLevels(int chunk,int sequential)
         {
-            ulong leaf = words[chunk];
+            ulong leaf = Read(0,chunk);
             int bit = sequential >= 0 ? sequential : math.tzcnt(leaf);
-            words[chunk] = leaf &= leaf-1;
+            Write(0,chunk,leaf &= leaf-1);
             if (leaf == 0) ClearParents(chunk);
             return (chunk<<6)+bit;
         }
@@ -233,9 +299,9 @@ namespace DLS.Kernel
         {
             for (int level=1;level<Layout.Offsets.Length;level++)
             {
-                int at = Layout.Offsets[level]+(child>>6);
-                ulong parent = words[at] & ~(1UL << (child&63));
-                words[at] = parent;
+                int at=child>>6;
+                ulong parent = Read(level,at) & ~(1UL << (child&63));
+                Write(level,at,parent);
                 if (parent != 0) break;
                 child >>= 6;
             }

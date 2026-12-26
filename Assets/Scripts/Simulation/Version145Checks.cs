@@ -2131,7 +2131,7 @@ namespace DLS.Simulation
         static void VerifyOrderedStorage145()
         {
             using var log=new StreamWriter(folder+"/ordered-storage145.csv"){AutoFlush=true};
-            log.WriteLine("size,local,tick,ops,capacity,growth,moved,added,removed,draws,pcg,hash,metadata,apply_us,total_us,mode,retained,ordered,executed");
+            log.WriteLine("size,local,tick,ops,capacity,growth,moved,added,removed,draws,pcg,hash,metadata,apply_us,total_us,mode,retained,ordered,executed,paged");
             var model=Simulator.Model;
             bool stable=EventPlan.StableSections,wires=EventPlan.StableWires,branches=EventPlan.BranchWires;
             bool local=EventPlan.LocalEnabled,native=Simulator.Native,tables=Simulator.UseTables;
@@ -2222,9 +2222,9 @@ namespace DLS.Simulation
                             else
                             {
                                 Check(expected[t]==state && (t==0 || prior==plan),$"ordered storage {n}/{t}");
-                                if(t==0 || growth!=0) retained=plan.CaptureOrderedStorage();
+                                if(t==0) retained=plan.CaptureOrderedStorage();
                                 Check(retained(),$"ordered buffer replaced or stale slot {n}/{t}");
-                                if(t>=3 && t<34) Check(growth==0 && moved<=2,$"ordered prefix copied {n}/{t}");
+                                if(t>=2 && t<34) Check((t==2 || growth==0) && moved<=2,$"ordered prefix copied {n}/{t}");
                                 if(t==38) Check(growth==0 && moved<=140,"excessive batch moves");
                                 if(t==45) Check(plan.SectionsAdded==81 && plan.SectionsRemoved==81,"missing ordered edits");
                                 if(mode==2 && t>=2 && t<=38)
@@ -2236,7 +2236,7 @@ namespace DLS.Simulation
                                 }
                             }
                             double us=1e6/Stopwatch.Frequency;
-                            log.WriteLine($"{n},{enabled},{t},{plan.Count},{plan.OrderedCapacity},{growth},{moved},{plan.SectionsAdded},{plan.SectionsRemoved},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2},{mode},{kept},{ordered},{executed}");
+                            log.WriteLine($"{n},{enabled},{t},{plan.Count},{plan.OrderedCapacity},{growth},{moved},{plan.SectionsAdded},{plan.SectionsRemoved},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2},{mode},{kept},{ordered},{executed},1");
                         }
                     }
                 }
@@ -2399,12 +2399,29 @@ namespace DLS.Simulation
                         }
                     }
                 }
+                VerifyMixedWireUpdates145();
+                VerifyMixedSections145();
+                VerifyNestedBranches145();
+                VerifyQueueGrowth145();
                 VerifyParentIndex145();
                 VerifyLiveDefinitions145();
                 VerifyDefinitionGuards145();
+                VerifyNestedLayout145();
+                VerifyPausedHierarchy145();
+                VerifyStagedCommands145();
+                VerifyRollback145();
+                VerifyBusReplacement145();
+                VerifyCallbackReplacement145();
+                VerifyNestedCallbacks145();
+                VerifyCollapsedDefinition145();
+                VerifyRootExpansion145();
+                VerifyNestedTimers145();
                 VerifyUndoGroups145();
                 VerifyConnectedReplacement145();
                 VerifyBackgroundEdits145();
+                VerifyBackgroundDependencies145();
+                VerifyLibraryDeletion145();
+                VerifyDependencyRollback145();
                 VerifyRootResolverEdits145();
             }
             finally
@@ -2487,10 +2504,31 @@ namespace DLS.Simulation
             Check(lib.GetDirectParentChips("NAND").Single()==other,"removed parent still indexed");
         }
 
+        // Rebuild the reference plan with the same surviving child order
+        // as the live hierarchy. Ready-child tie breaking observes it.
+        static void PreserveOrder(SimChip old,SimChip current)
+        {
+            if(old==current || current.SubChips.Length==0) return;
+            var byId=current.SubChips.ToDictionary(s=>s.ID);
+            var added=current.SubChips.Where(c=>!old.TryGetSubChipFromID(c.ID).success).ToArray();
+            int pos=0;
+            foreach(var child in old.SubChips)
+                if(byId.TryGetValue(child.ID,out var next))
+                {
+                    current.SubChips[pos++]=next;
+                    PreserveOrder(child,next);
+                }
+            foreach(var child in added) current.SubChips[pos++]=child;
+            Check(pos==current.SubChips.Length,"definition reference order");
+        }
+
         static void VerifyLiveDefinitions145()
         {
             using var log=new StreamWriter(folder+"/live-definitions145.csv"){AutoFlush=true};
-            log.WriteLine("model,size,local,tick,definitions,instances,edits,removed,draws,pcg,hash,metadata,apply_us,total_us");
+            using var reverse=new StreamWriter(folder+"/live-reverse145.csv"){AutoFlush=true};
+            const string header="model,size,local,tick,definitions,instances,edits,removed,draws,pcg,hash,metadata,apply_us,total_us";
+            log.WriteLine(header);
+            reverse.WriteLine(header);
             var project=Project.ActiveProject;
             bool pack=Simulator.Pack,relink=EventPlan.RelinkDefinitions;
             var nand=library.GetChipDescription("NAND");
@@ -2508,28 +2546,14 @@ namespace DLS.Simulation
                 if(version==3) leaf.SubChips=leaf.SubChips.Where(s=>s.ID!=b.PinOwnerID).ToArray();
                 return leaf;
             }
-            // Rebuild the reference plan with the same surviving child order
-            // as the live hierarchy. Ready-child tie breaking observes it.
-            void PreserveOrder(SimChip old,SimChip current)
-            {
-                if(old==current || current.SubChips.Length==0) return;
-                var byId=current.SubChips.ToDictionary(s=>s.ID);
-                int pos=0;
-                foreach(var child in old.SubChips)
-                    if(byId.TryGetValue(child.ID,out var next))
-                    {
-                        current.SubChips[pos++]=next;
-                        PreserveOrder(child,next);
-                    }
-                Check(pos==current.SubChips.Length,"definition reference order");
-            }
             try
             {
                 foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
                 foreach(int size in new[]{1,65,1024})
                 {
                     var expected=new (ulong hash,ulong metadata,uint pcg,long draws)[24];
-                    foreach(bool enabled in new[]{false,true})
+                    foreach(bool reversed in new[]{false,true})
+                    foreach(bool enabled in reversed ? new[]{true,false} : new[]{false,true})
                     {
                         var leaf=Leaf(0);
                         var bank=new Circuit();
@@ -2601,19 +2625,19 @@ namespace DLS.Simulation
                             Check(root.GetSubChipFromID(clk.PinOwnerID)==independent &&
                                   root.GetSubChipFromID(ram.PinOwnerID)==retained && data==retained.InternalState,
                                   "unrelated memory or clock replaced");
-                            if(!enabled) expected[t]=state;
-                            else
+                            if(!enabled && !reversed) expected[t]=state;
+                            else Check(state==expected[t],$"live definition state {model}/{size}/{t} {state} != {expected[t]}");
+                            if(enabled)
                             {
                                 Check(original==root && (t==0 || plan==prior) && schedule(),
                                     $"lost live plan {model}/{size}/{t}: {prior?.EditFallback}");
                                 Check(Simulator.Revision==revision+(edit ? 1 : 0),"definition revision");
-                                Check(state==expected[t],$"live definition state {model}/{size}/{t} {state} != {expected[t]}");
                                 if(edit) Check(plan.RelinkedDefinitions==(t==19 ? 2 : 3) &&
                                     plan.RelinkedInstances==3+(t==19 ? 0 : 2*size) &&
                                     plan.RelinkedRemovals==(t>=15 ? 2*size : 0),"wrong live dependency set");
                             }
                             double us=1e6/Stopwatch.Frequency;
-                            log.WriteLine($"{model},{size},{(enabled?1:0)},{t},{(edit?plan.RelinkedDefinitions:0)},{(edit?plan.RelinkedInstances:0)},{(edit?plan.RelinkedWires:0)},{(edit?plan.RelinkedRemovals:0)},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2}");
+                            (reversed ? reverse : log).WriteLine($"{model},{size},{(enabled?1:0)},{t},{(edit?plan.RelinkedDefinitions:0)},{(edit?plan.RelinkedInstances:0)},{(edit?plan.RelinkedWires:0)},{(edit?plan.RelinkedRemovals:0)},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2}");
                         }
                     }
                 }
@@ -2656,16 +2680,809 @@ namespace DLS.Simulation
                         wire.ConnectedTargetPins.SequenceEqual(root.GetSubChipFromID(gate.PinOwnerID).InputPins),
                         "duplicate wire reordered receiver list");
                     Simulator.RunSimulationStep(root,null,audio);
-                    // Reject an insertion before touching existing wires.
+                    // A valid insertion uses the live plan. A different root
+                    // must still be rejected before touching existing wires.
                     c.Gate("CLOCK");
+                    Check(Simulator.TryRelink(root,lib.Compiler.Compile(c.Description(desc.Name),false)) &&
+                          plan.RelinkedAdditions==1 && root.SubChips.Length==3 && Simulator.Plan==plan,
+                          "definition insertion failed");
+                    Simulator.RunSimulationStep(root,null,audio);
                     version=Simulator.Revision;
                     var pins=wire.ConnectedTargetPins;
-                    Check(!Simulator.TryRelink(root,lib.Compiler.Compile(c.Description(desc.Name),false)) &&
+                    Check(!Simulator.TryRelink(root,lib.Compiler.Compile(c.Description("unrelated"),false)) &&
                         Simulator.Revision==version && pins==wire.ConnectedTargetPins && Simulator.Plan==plan &&
                         !string.IsNullOrEmpty(plan.EditFallback),"partial update on layout rejection");
                 }
             }
             finally { Simulator.Reset(); EventPlan.RelinkDefinitions=relink; }
+        }
+
+        static void VerifyPausedHierarchy145()
+        {
+            using var log=new StreamWriter(folder+"/paused-hierarchy145.csv"){AutoFlush=true};
+            log.WriteLine("model,padding,action,visited_owners,placement_checks,inserted,removed,reused_ops,rank_moves,allocated_bytes,apply_us");
+            var clock=library.GetChipDescription("CLOCK");
+            var nand=library.GetChipDescription("NAND");
+            ChipDescription Leaf(bool add)
+            {
+                var c=new Circuit();
+                c.Output(c.Gate("CLOCK"));
+                if(add) c.Gate("NAND");
+                return c.Description("paused leaf");
+            }
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            foreach(int padding in new[]{0,64,4096})
+            {
+                Simulator.Reset(133);
+                Simulator.Model=model;
+                var leaf=Leaf(false);
+                var lib=new ChipLibrary(new[]{leaf},new[]{clock,nand});
+                var c=new Circuit();
+                var clk=c.Gate("CLOCK");
+                c.Output(clk);
+                for(int i=0;i<padding;i++) c.Gate("NAND");
+                var desc=c.Description("paused hierarchy");
+                const int id=50000;
+                desc.SubChips=desc.SubChips.Append(new SubChipDescription{Name=leaf.Name,ID=id}).ToArray();
+                var root=Simulator.BuildSimChip(desc,lib);
+                var audio=new SimAudio();
+                for(int t=0;t<5;t++) Simulator.RunSimulationStep(root,null,audio);
+                var plan=Simulator.Plan;
+                var timer=root.GetSubChipFromID(clk.PinOwnerID);
+                var due=plan.TimerDue(timer);
+                long revision=Simulator.Revision;
+                long unsupported=Simulator.UnsupportedEdits;
+                int original=plan.Count;
+                foreach(string action in new[]{"insert","remove","insert","retire"})
+                {
+                    var next=Leaf(action=="insert");
+                    lib.NotifyChipSaved(next);
+                    var definition=lib.Compiler.Compile(desc,false);
+                    long moved=plan.OrderedMoves;
+                    int previous=plan.Count;
+                    long bytes=GC.GetAllocatedBytesForCurrentThread();
+                    long started=Stopwatch.GetTimestamp();
+                    if(action=="retire")
+                    {
+                        Simulator.RemoveSubChip(root,id);
+                        Simulator.ApplyModifications();
+                    }
+                    else Check(Simulator.TryRelink(root,definition),"paused hierarchy relink "+plan.EditFallback);
+                    double us=(Stopwatch.GetTimestamp()-started)*1e6/Stopwatch.Frequency;
+                    bytes=AllocatedSince(bytes);
+                    moved=plan.OrderedMoves-moved;
+                    int inserted=Math.Max(0,plan.Count-previous),removed=Math.Max(0,previous-plan.Count);
+                    Check(plan==Simulator.Plan && Simulator.Revision==++revision && Simulator.simulationFrame==5 &&
+                          plan.TimerDue(timer)==due && Simulator.UnsupportedEdits==unsupported &&
+                          plan.Count==original+(action=="insert" ? 1 : action=="remove" ? 0 : -3) &&
+                          moved<=removed+1,"paused hierarchy "+model+"/"+action+"/"+padding);
+                    int visited=action=="retire" ? 1 : plan.RelinkedInstances;
+                    int compared=action=="retire" ? 0 : plan.ComparedPlacements;
+                    Check(compared<=6,"unrelated placement scan "+compared);
+                    log.WriteLine($"{model},{padding},{action},{visited},{compared},{inserted},{removed},{previous-removed},{moved},{bytes},{us:F2}");
+                }
+                Check(!root.TryGetSubChipFromID(id).success,"paused ancestor retained");
+                Simulator.RunSimulationStep(root,null,audio);
+                Check(plan==Simulator.Plan && root.OutputPins[0].State==timer.OutputPins[0].State,
+                    "paused hierarchy resume");
+            }
+        }
+
+        static void VerifyNestedLayout145()
+        {
+            var clock=library.GetChipDescription("CLOCK");
+            var nand=library.GetChipDescription("NAND");
+            var memory=library.GetChipDescription("dev.RAM-8");
+            const int size=65;
+            ChipDescription Leaf(int version)
+            {
+                var c=new Circuit();
+                var input=c.Input();
+                var data=c.Input(version==1 ? PinBitCount.Bit4 : PinBitCount.Bit1);
+                var clk=c.Gate("CLOCK");
+                var output=c.Output(clk);
+                c.Output(data,version==1 ? PinBitCount.Bit4 : PinBitCount.Bit1);
+                if(version==1)
+                {
+                    var other=c.Gate("CLOCK");
+                    c.Wire(other,output);
+                }
+                if(version==2) c.Gate("NAND",input,input);
+                var leaf=c.Description("nested layout");
+                if(version==1) Array.Reverse(leaf.InputPins);
+                return leaf;
+            }
+            ChipDescription Host(int version)
+            {
+                var c=new Circuit();
+                var input=c.Input();
+                var data=c.Input(version==1 ? PinBitCount.Bit4 : PinBitCount.Bit1);
+                c.Gate("dev.RAM-8");
+                for(int i=0;i<size;i++)
+                {
+                    c.Wire(input,new PinAddress(500+i,1));
+                    c.Wire(data,new PinAddress(500+i,2));
+                }
+                var output=c.Output(new PinAddress(500,4));
+                c.Wire(new PinAddress(501,4),output);
+                c.Output(new PinAddress(500,5),version==1 ? PinBitCount.Bit4 : PinBitCount.Bit1);
+                var host=c.Description("layout host");
+                host.SubChips=host.SubChips.Concat(Enumerable.Range(500,size)
+                    .Select(id=>new SubChipDescription{ID=id,Name="nested layout"})).ToArray();
+                return host;
+            }
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            {
+                var expected=new (ulong hash,uint pcg,long draws)[20];
+                var reference=new string[20];
+                string Trace(SimChip c) => string.Join(" ",c.InputPins.Concat(c.OutputPins).Select(p=>$"{p.ID}={p.State}@{p.latestSourceParentChipID}.{p.latestSourceID}"))+
+                    " ["+string.Join(",",c.SubChips.Take(4).Select(s=>s.ID))+"]";
+                foreach(bool local in new[]{false,true})
+                {
+                    Simulator.Reset(132);
+                    Simulator.Model=model;
+                    var lib=new ChipLibrary(new[]{Leaf(0)},new[]{clock,nand,memory});
+                    var root=Simulator.BuildSimChip(Host(0),lib);
+                    var audio=new SimAudio();
+                    var retained=root.GetSubChipFromID(3);
+                    var first=root.GetSubChipFromID(500);
+                    var compatible=first.InputPins[0];
+                    for(int t=0;t<expected.Length;t++)
+                    {
+                        if(t is 4 or 9 or 14)
+                        {
+                            int version=t==4 ? 1 : t==9 ? 2 : 0;
+                            lib.NotifyChipSaved(Leaf(version));
+                            var def=lib.Compiler.Compile(Host(version),false);
+                            if(local)
+                            {
+                                var plan=Simulator.Plan;
+                                long revision=Simulator.Revision;
+                                Check(Simulator.TryRelink(root,def) && Simulator.Plan==plan &&
+                                    plan.RelinkedAdditions==(version==0 ? 0 : size) &&
+                                    plan.RelinkedRemovals==(version==1 ? 0 : size) &&
+                                    plan.RelinkedPorts==(version==0 ? 0 : size+1) &&
+                                    Simulator.Revision==revision+1,"nested layout transaction "+plan.EditFallback);
+                                Check(root.GetSubChipFromID(500)==first && first.InputPins[version==1 ? 1 : 0]==compatible &&
+                                      root.GetSimPinFromAddress(new PinAddress(500,1))==compatible &&
+                                      root.GetSimPinFromAddress(new PinAddress(500,2)).Width==(version==1 ? 4 : 1),
+                                      "nested layout index");
+                            }
+                            else
+                            {
+                                var old=root;
+                                root=DefinitionCompiler.Instantiate(def,-1,null,root);
+                                PreserveOrder(old,root);
+                            }
+                        }
+                        root.InputPins[0].State=(uint)(t&1);
+                        root.InputPins[1].State=root.InputPins[1].Width==4 ? 13u : (uint)(t&1);
+                        Simulator.RunSimulationStep(root,null,audio);
+                        Check(root.GetSubChipFromID(3)==retained,"nested edit reset RAM");
+                        var state=(Digest(root,1),Simulator.Pcg,Simulator.rng.draws);
+                        string trace=Trace(root)+" "+Trace(root.GetSubChipFromID(500));
+                        if(!local) { expected[t]=state; reference[t]=trace; }
+                        else Check(state==expected[t],$"nested layout {model}/{t}: {state} != {expected[t]} {trace} vs {reference[t]}");
+                    }
+                }
+            }
+        }
+
+        static void VerifyQueueGrowth145()
+        {
+            foreach(int start in new[]{0,1,63,64,65,130,4095,4096})
+            {
+                using var live=new Tree64(new Tree64Layout(start));
+                using var later=new Tree64(new Tree64Layout(start));
+                using var timers=new Calendar(start);
+                var pending=new SortedSet<int>();
+                var scheduled=new SortedDictionary<int,long>();
+                var random=new Random(145+start);
+                int previous=0;
+                foreach(int n in new[]{start,1,64,65,129,513,4096,4097,8313})
+                {
+                    if(n<start || n<=previous) continue;
+                    var layout=new Tree64Layout(n);
+                    live.Grow(layout);
+                    later.Grow(layout);
+                    timers.Grow(n);
+                    foreach(var pair in scheduled)
+                        Check(timers.Deadline(pair.Key)==pair.Value,"growth changed deadline");
+                    for(int rank=0;rank<n;rank++)
+                        Check(live.Contains(rank)==pending.Contains(rank) &&
+                              later.Contains(rank)==(rank<previous && rank%3==0),"growth changed mark");
+                    for(int rank=previous;rank<n;rank++)
+                    {
+                        if(random.Next(4)==0 || rank==n-1) { live.Mark(rank); pending.Add(rank); }
+                        if(rank%3==0) later.Mark(rank);
+                        if(rank%5==0 || rank==n-1) timers.Schedule(rank,scheduled[rank]=7+rank%4);
+                    }
+                    Check(timers.Count==scheduled.Count && live.FirstRank()==pending.Min,"lost grown queue root");
+                    previous=n;
+                }
+                foreach(int rank in pending)
+                    Check(live.FirstRank()==rank && live.Take(live.FirstChunk())==rank,"growth rank order");
+                for(int tick=7;tick<=10;tick++)
+                {
+                    timers.Wake(tick,live);
+                    foreach(var pair in scheduled)
+                        if(pair.Value==tick) Check(live.FirstRank()==pair.Key && live.Unmark(pair.Key),"growth wake");
+                    Check(live.Empty,"duplicate wake after growth");
+                }
+                later.MarkAll();
+                for(int i=0;i<previous;i+=64)
+                    Check(later.Full(i>>6) && later.TakeChunk(i>>6)!=0,"grown dense leaf");
+                Check(later.Empty && timers.Count==0,"growth drain");
+            }
+        }
+
+        static void VerifyStagedCommands145()
+        {
+            var ram=library.GetChipDescription("dev.RAM-8");
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            {
+                Simulator.Reset(784);
+                Simulator.Model=model;
+                var c=new Circuit();
+                var clk=c.Gate("CLOCK");
+                var output=c.Output(clk);
+                var mem=c.Gate("dev.RAM-8");
+                var root=Simulator.BuildSimChip(c.Description("transaction"),library);
+                var audio=new SimAudio();
+                Simulator.RunSimulationStep(root,null,audio);
+                var original=root.GetSubChipFromID(mem.PinOwnerID);
+                var state=Digest(root,1);
+                var version=Simulator.Revision;
+                var random=Simulator.rng;
+                var draws=random.draws;
+                var schedule=Simulator.Plan.CaptureSchedule();
+                for(int i=0;i<4;i++)
+                {
+                    if(i!=3) Simulator.RemoveConnection(root,clk,output);
+                    Simulator.AddSubChip(root,ram,library,909,null);
+                    if(i==0) Simulator.AddSubChip(root,ram,library,909,null);
+                    if(i==1) Simulator.RemoveConnection(root,clk,output);
+                    if(i==2) Simulator.Configure(original,new uint[300]);
+                    if(i==3) Simulator.RemoveSubChip(root,clk.PinOwnerID);
+                    bool rejected=false;
+                    try { Simulator.ApplyModifications(); }
+                    catch(InvalidOperationException) { rejected=true; }
+                    catch(ArgumentException) { rejected=true; }
+                    Check(rejected && !Simulator.PendingEdits && Simulator.Revision==version &&
+                          Simulator.rng==random && random.draws==draws && Digest(root,1)==state && schedule() &&
+                          root.GetSimPinFromAddress(output).numInputConnections==1 && !root.TryGetSubChipFromID(909).success,
+                          "partial edit after validation failure");
+                }
+                var data=new uint[]{123};
+                Simulator.Configure(original,data);
+                data[0]=456;
+                Simulator.ApplyModifications();
+                Check(original.InternalState[0]==123,"mutable command payload");
+                Simulator.RemoveSubChip(root,mem.PinOwnerID);
+                Simulator.AddSubChip(root,ram,library,mem.PinOwnerID,null);
+                Simulator.Configure(original,data);
+                Simulator.ApplyModifications();
+                var live=root.GetSubChipFromID(mem.PinOwnerID);
+                var value=live.InternalState[0];
+                version=Simulator.Revision;
+                Simulator.Configure(original,data);
+                Simulator.ApplyModifications();
+                Check(live!=original && original.InternalState[0]==123 && live.InternalState[0]==value &&
+                    Simulator.Revision==version,"retired target accepted stale command");
+            }
+        }
+
+        static void VerifyRollback145()
+        {
+            var clk=library.GetChipDescription("CLOCK");
+            var ram=library.GetChipDescription("dev.RAM-8");
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            {
+                var expected=new (ulong hash,ulong metadata,uint pcg,long draws)[30];
+                for(int failure=0;failure<=8;failure++)
+                {
+                    Simulator.Reset(2197);
+                    Simulator.Model=model;
+                    var c=new Circuit();
+                    var a=c.Gate("CLOCK");
+                    var b=c.Gate("CLOCK");
+                    var mem=c.Gate("dev.RAM-8");
+                    var output=c.Output(a);
+                    c.Wire(a,output);
+                    c.Wire(b,output);
+                    var desc=c.Description("rollback");
+                    var lib=new ChipLibrary(new[]{desc},new[]{clk,ram});
+                    var root=Simulator.BuildSimChip(desc,lib);
+                    var original=root.GetSubChipFromID(a.PinOwnerID);
+                    var memory=root.GetSubChipFromID(mem.PinOwnerID);
+                    var data=memory.InternalState;
+                    var source=root.GetSimPinFromAddress(a);
+                    var oldEdge=source.EdgeGeneration(0);
+                    var retainedEdge=source.EdgeGeneration(1);
+                    Check(oldEdge!=retainedEdge,"parallel edge identity");
+                    var audio=new SimAudio();
+                    for(int tick=0;tick<expected.Length;tick++)
+                    {
+                        if(tick==5 && failure!=0)
+                        {
+                            var plan=Simulator.Plan;
+                            var schedule=plan.CheckpointWork();
+                            var revision=Simulator.Revision;
+                            var before=(Digest(root,1),OrderMetadata(root,1),Simulator.Pcg,Simulator.rng.draws);
+                            long recoveries=Simulator.RecoveredEdits;
+                            int step=0;
+                            bool aborted=false;
+                            Simulator.EditFault=()=>
+                            {
+                                if(++step==failure || failure==8) throw new ApplicationException("edit interruption");
+                            };
+                            try
+                            {
+                                if(failure==8)
+                                {
+                                    var after=c.Description(desc.Name);
+                                    after.SubChips=after.SubChips.Skip(1).ToArray();
+                                    after.Wires=after.Wires.Skip(2).ToArray();
+                                    Simulator.TryRelink(root,lib.Compiler.Compile(after,false));
+                                }
+                                else
+                                {
+                                    Simulator.Configure(memory,new uint[]{123,456});
+                                    Simulator.RemoveConnection(root,a,output);
+                                    Simulator.RemoveConnection(root,a,output);
+                                    Simulator.RemoveSubChip(root,a.PinOwnerID);
+                                    Simulator.AddSubChip(root,ram,lib,a.PinOwnerID,null);
+                                    Simulator.AddPin(root,902,true,1);
+                                    Simulator.AddConnection(root,new PinAddress(902,0),output);
+                                    Simulator.ApplyModifications();
+                                }
+                            }
+                            catch(ApplicationException ex) when(ex.Message=="edit interruption") { aborted=true; }
+                            finally { Simulator.EditFault=null; }
+                            Check(aborted && Simulator.RecoveredEdits==recoveries+1 && Simulator.Revision==revision &&
+                                Simulator.simulationFrame==tick && !Simulator.PendingEdits &&
+                                root.GetSubChipFromID(a.PinOwnerID)==original && !original.Retired && memory.InternalState==data &&
+                                source.EdgeGeneration(0)==oldEdge && source.EdgeGeneration(1)==retainedEdge &&
+                                before==(Digest(root,1),OrderMetadata(root,1),Simulator.Pcg,Simulator.rng.draws),
+                                $"rollback state {model}/{failure}");
+                            Check(schedule(),$"rollback schedule {model}/{failure}");
+                        }
+                        if(tick==12)
+                        {
+                            Simulator.RemoveConnection(root,a,output);
+                            Simulator.AddConnection(root,a,output);
+                            Simulator.ApplyModifications();
+                            Check(source.EdgeGeneration(0)==retainedEdge && source.EdgeGeneration(1)!=oldEdge,
+                                "parallel edge reuse");
+                        }
+                        if(tick==19)
+                        {
+                            Simulator.RemoveConnection(root,a,output);
+                            Simulator.RemoveConnection(root,a,output);
+                            Simulator.RemoveSubChip(root,a.PinOwnerID);
+                            Simulator.AddSubChip(root,clk,lib,a.PinOwnerID,null);
+                            Simulator.AddConnection(root,a,output);
+                            Simulator.ApplyModifications();
+                            var replacement=root.GetSubChipFromID(a.PinOwnerID);
+                            Check(original.Generation!=replacement.Generation && source.Generation!=replacement.OutputPins[0].Generation &&
+                                original.Retired && original.Template.Generation==replacement.Template.Generation,
+                                "instance generation reused");
+                        }
+                        Simulator.RunSimulationStep(root,null,audio);
+                        var state=(Digest(root,1),OrderMetadata(root,1),Simulator.Pcg,Simulator.rng.draws);
+                        if(failure==0) expected[tick]=state;
+                        else Check(state==expected[tick],$"rollback replay {model}/{failure}/{tick}: {state} vs {expected[tick]}");
+                    }
+                }
+            }
+        }
+
+        static void VerifyBusReplacement145()
+        {
+            var previous=Project.ActiveProject;
+            bool pack=Simulator.Pack;
+            try
+            {
+                var origin=library.GetChipDescription("BUS-1");
+                var end=library.GetChipDescription("BUS-TERMINUS-1");
+                var wide=library.GetChipDescription("BUS-4");
+                var wideEnd=library.GetChipDescription("BUS-TERMINUS-4");
+                var clock=library.GetChipDescription("CLOCK");
+                var c=new Circuit();
+                var clk=c.Gate(clock.Name);
+                var source=c.Gate(origin.Name,clk);
+                var target=new PinAddress(500,end.InputPins[0].ID);
+                c.Wire(source,target);
+                c.Output(source);
+                var desc=c.Description("paired bus");
+                desc.SubChips[1].InternalData=new uint[]{500,0};
+                desc.SubChips=desc.SubChips.Append(new SubChipDescription{ID=500,Name=end.Name,
+                    InternalData=new[]{(uint)source.PinOwnerID,1u}}).ToArray();
+                for(int i=0;i<desc.Wires.Length;i++) desc.Wires[i].Points=new UnityEngine.Vector2[2];
+                var lib=new ChipLibrary(new[]{desc},new[]{clock,origin,end,wide,wideEnd});
+                var project=new Project(new ProjectDescription{ProjectName="MainTest",DeterministicSeed=813},lib);
+                lib.CacheDirectory=null;
+                lib.InvalidatePlans();
+                project.controller=new ChipInteractionController(project);
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                {
+                    Simulator.Reset(813);
+                    Simulator.Model=model;
+                    var (dev,failed)=DevChipInstance.LoadFromDescriptionTest(desc,lib);
+                    Check(!failed,"bus host load");
+                    dev.SetSimChip(Simulator.BuildSimChip(desc,lib));
+                    project.SetNewActiveDevChip(dev);
+                    var root=dev.SimChip;
+                    var audio=new SimAudio();
+                    Simulator.RunSimulationStep(root,null,audio);
+                    var plan=Simulator.Plan;
+                    var retained=root.GetSubChipFromID(clk.PinOwnerID);
+                    for(int i=0;i<20;i++)
+                    {
+                        bool changed=i%2==0;
+                        long revision=Simulator.Revision;
+                        if(i==0)
+                        {
+                            var replacement=new SubChipInstance(wide,new SubChipDescription{ID=source.PinOwnerID,Name=wide.Name});
+                            Check(dev.UndoController.ReplaceSubChip(dev.GetSubchips().Single(s=>s.ID==source.PinOwnerID),replacement),
+                                "bus replacement rejected");
+                        }
+                        else if(changed) dev.UndoController.TryRedo();
+                        else dev.UndoController.TryUndo();
+                        Simulator.ApplyModifications();
+                        Simulator.RunSimulationStep(root,null,audio);
+                        var line=dev.Wires.Single(w=>w.IsBusWire);
+                        var from=(SubChipInstance)line.SourcePin.parent;
+                        var to=(SubChipInstance)line.TargetPin.parent;
+                        Check(Simulator.Revision==revision+1 && plan==Simulator.Plan && root.GetSubChipFromID(clk.PinOwnerID)==retained &&
+                            from.ID==source.PinOwnerID && to.ID==500 && from.LinkedBusPairID==to.ID && to.LinkedBusPairID==from.ID &&
+                            from.Description==(changed ? wide : origin) && to.Description==(changed ? wideEnd : end) &&
+                            to.BusIsFlipped && dev.Wires.Count==(changed ? 1 : 3) && line.BitWires.Length==(changed ? 4 : 1) &&
+                            root.GetSubChipFromID(500).InputPins[0].numInputConnections==1 &&
+                            root.OutputPins[0].numInputConnections==(changed ? 0 : 1),$"paired bus {model}/{i}");
+                    }
+                }
+            }
+            finally { Project.ActiveProject=previous; Simulator.Pack=pack; }
+        }
+
+        static void VerifyCallbackReplacement145()
+        {
+            var fn=new ChipDescription { Name="mutable probe",ChipType=(ChipType)9146,
+                InputPins=new[]{new PinDescription{ID=1,BitCount=PinBitCount.Bit1}},
+                OutputPins=new[]{new PinDescription{ID=2,BitCount=PinBitCount.Bit1}},
+                SubChips=Array.Empty<SubChipDescription>(),Wires=Array.Empty<WireDescription>() };
+            var c=new Circuit();
+            var x=c.Input();
+            var y=c.Input();
+            var output=c.Output(x);
+            c.Wire(y,output);
+            var host=c.Description("callback host");
+            var lib=new ChipLibrary(new[]{host},new[]{fn});
+            var calls=new List<(long tick,int id,uint input)>();
+            lib.RegisterLogic(fn.ChipType,new LogicExtension((chip,tick)=>
+            {
+                var input=chip.InputPins[0].State;
+                calls.Add((tick,chip.ID,input));
+                chip.OutputPins[0].State=Simulator.RandomBool() ? input : 1;
+            },"mutable opaque"));
+            bool saved=EventPlan.LocalEnabled;
+            try
+            {
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                {
+                    var expected=new (ulong state,uint pcg,long draws)[112];
+                    var reference=new List<(long tick,int id,uint input)>();
+                    foreach(bool enabled in new[]{false,true})
+                    {
+                        Simulator.Reset(881);
+                        Simulator.Model=model;
+                        EventPlan.LocalEnabled=enabled;
+                        var root=Simulator.BuildSimChip(host,lib);
+                        var audio=new SimAudio();
+                        calls.Clear();
+                        void Add(int id)
+                        {
+                            Simulator.AddSubChip(root,fn,lib,id,null);
+                            Simulator.AddConnection(root,x,new PinAddress(id,1));
+                            Simulator.AddConnection(root,new PinAddress(id,2),output);
+                        }
+                        void Drop(int id)
+                        {
+                            Simulator.RemoveConnection(root,new PinAddress(id,2),output);
+                            Simulator.RemoveConnection(root,x,new PinAddress(id,1));
+                            Simulator.RemoveSubChip(root,id);
+                        }
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            var plan=Simulator.Plan;
+                            if(t==1) { Add(10); Add(11); }
+                            if(t==3) { Drop(10); Add(10); }
+                            if(t==5) { Drop(11); Add(12); }
+                            if(t==102) { Drop(10); Drop(12); }
+                            Simulator.ApplyModifications();
+                            root.InputPins[0].State=(uint)(t&1);
+                            root.InputPins[1].State=(uint)((t>>1)&1);
+                            Simulator.RunSimulationStep(root,null,audio);
+                            var state=(Digest(root,1),Simulator.Pcg,Simulator.rng.draws);
+                            if(!enabled) expected[t]=state;
+                            else Check((t==0 || plan==Simulator.Plan) && state==expected[t],
+                                $"callback replacement {model}/{t}: {state} vs {expected[t]}");
+                        }
+                        if(!enabled) reference.AddRange(calls);
+                        else Check(calls.Count==202 && calls.SequenceEqual(reference),"callback order "+model);
+                    }
+                }
+            }
+            finally { EventPlan.LocalEnabled=saved; }
+        }
+
+        static void VerifyCollapsedDefinition145()
+        {
+            bool tables=Simulator.UseTables;
+            try
+            {
+                Simulator.UseTables=true;
+                var nand=library.GetChipDescription("NAND");
+                var clock=library.GetChipDescription("CLOCK");
+                ChipDescription Leaf(bool change)
+                {
+                    var c=new Circuit();
+                    var x=c.Input();
+                    var y=c.Input();
+                    c.Output(c.Gate("NAND",change ? y : x,change ? y : x));
+                    return c.Description("collapsed part");
+                }
+                var c=new Circuit();
+                var a=c.Input();
+                var b=c.Input();
+                c.Gate("CLOCK");
+                c.Wire(a,new PinAddress(50,1));
+                c.Wire(b,new PinAddress(50,2));
+                c.Output(new PinAddress(50,4));
+                c.Output(a);
+                var host=c.Description("collapsed host");
+                host.SubChips=host.SubChips.Append(new SubChipDescription{ID=50,Name="collapsed part"}).ToArray();
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                {
+                    var expected=new uint[16];
+                    foreach(int mode in new[]{0,1,2})
+                    {
+                        bool local=mode!=0;
+                        Simulator.Reset(887);
+                        Simulator.Model=model;
+                        var lib=new ChipLibrary(new[]{Leaf(false)},new[]{nand,clock});
+                        var root=Simulator.BuildSimChip(host,lib);
+                        var retained=root.GetSubChipFromID(3);
+                        var neighbor=root.InputPins[0].ConnectedTargetPins[1];
+                        long wire=root.InputPins[0].EdgeGeneration(1);
+                        var audio=new SimAudio();
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            var plan=Simulator.Plan;
+                            if(t==2)
+                            {
+                                Simulator.AddPin(root,777,true,1);
+                                Simulator.RemovePin(root,777);
+                                Simulator.ApplyModifications();
+                                Check(root.Template==null,"host layout should be invalidated by edits");
+                            }
+                            if(t is 4 or 10)
+                            {
+                                lib.NotifyChipSaved(Leaf(t==4));
+                                if(mode==2)
+                                {
+                                    Simulator.RefreshDependencies(root,lib,new[]{host.SubChips[^1]});
+                                    Simulator.ApplyModifications();
+                                    Check(root.InputPins[0].ConnectedTargetPins[1]==neighbor &&
+                                          root.InputPins[0].EdgeGeneration(1)==wire,"unrelated root fanout moved");
+                                }
+                                else
+                                {
+                                    var def=lib.Compiler.Compile(host,false);
+                                    if(local) Check(Simulator.TryRelink(root,def),"collapsed relink "+plan.EditFallback);
+                                    else root=DefinitionCompiler.Instantiate(def,-1,null,root);
+                                }
+                            }
+                            root.InputPins[0].State=(uint)(t&1);
+                            root.InputPins[1].State=1-root.InputPins[0].State;
+                            Simulator.RunSimulationStep(root,null,audio);
+                            if(!local) expected[t]=root.OutputPins[0].State;
+                            else Check(root.OutputPins[0].State==expected[t] && (t==0 || Simulator.Plan==plan) &&
+                                root.GetSubChipFromID(3)==retained,$"collapsed state {model}/{t}");
+                        }
+                    }
+                }
+            }
+            finally { Simulator.UseTables=tables; }
+        }
+
+        static void VerifyNestedCallbacks145()
+        {
+            var fn=new ChipDescription { Name="ordered probe",ChipType=(ChipType)9147,
+                InputPins=Array.Empty<PinDescription>(),
+                OutputPins=new[]{new PinDescription{ID=1,BitCount=PinBitCount.Bit1}},
+                SubChips=Array.Empty<SubChipDescription>(),Wires=Array.Empty<WireDescription>() };
+            var nand=library.GetChipDescription("NAND");
+            ChipDescription Leaf(bool extra)
+            {
+                var c=new Circuit();
+                var gate=c.Gate("NAND");
+                c.Wire(gate,new PinAddress(gate.PinOwnerID,nand.InputPins[0].ID));
+                var output=c.Output(new PinAddress(90,1));
+                if(extra) c.Wire(new PinAddress(91,1),output);
+                var leaf=c.Description("shared callback");
+                leaf.SubChips=leaf.SubChips.Concat(Enumerable.Range(90,extra ? 2 : 1)
+                    .Select(id=>new SubChipDescription{ID=id,Name=fn.Name})).ToArray();
+                return leaf;
+            }
+            var circuit=new Circuit();
+            for(int i=0;i<17;i++)
+                circuit.Output(new PinAddress(50+i,2));
+            var host=circuit.Description("ordered callback host");
+            host.SubChips=Enumerable.Range(50,17).Select(id=>new SubChipDescription{ID=id,Name="shared callback"}).ToArray();
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            {
+                var expected=new (ulong hash,uint pcg,long draws)[110];
+                var reference=new List<(long tick,int parent,int id)>();
+                foreach(bool local in new[]{false,true})
+                {
+                    Simulator.Reset(353);
+                    Simulator.Model=model;
+                    var calls=new List<(long tick,int parent,int id)>();
+                    var lib=new ChipLibrary(new[]{Leaf(false)},new[]{fn,nand});
+                    lib.RegisterLogic(fn.ChipType,new LogicExtension((chip,tick)=>
+                    {
+                        calls.Add((tick,chip.Parent.ID,chip.ID));
+                        chip.OutputPins[0].State=Simulator.RandomBool() ? 1u : 0u;
+                    },"hierarchy"));
+                    var root=Simulator.BuildSimChip(host,lib);
+                    var audio=new SimAudio();
+                    for(int t=0;t<expected.Length;t++)
+                    {
+                        if(t is 4 or 13 or 32 or 105)
+                        {
+                            lib.NotifyChipSaved(Leaf(t is 4 or 32));
+                            var definition=lib.Compiler.Compile(host,false);
+                            if(local)
+                            {
+                                var plan=Simulator.Plan;
+                                Check(Simulator.TryRelink(root,definition) && plan==Simulator.Plan,
+                                    "nested callback fallback "+plan.EditFallback);
+                            }
+                            else
+                            {
+                                var prior=root;
+                                root=DefinitionCompiler.Instantiate(definition,-1,null,prior);
+                                PreserveOrder(prior,root);
+                            }
+                        }
+                        Simulator.RunSimulationStep(root,null,audio);
+                        var state=(Digest(root,1),Simulator.Pcg,Simulator.rng.draws);
+                        if(!local) expected[t]=state;
+                        else Check(expected[t]==state,$"nested callback {model}/{t}: {state} vs {expected[t]}");
+                    }
+                    if(!local) reference.AddRange(calls);
+                    else Check(calls.SequenceEqual(reference),"nested callback order "+model);
+                }
+            }
+        }
+
+        static void VerifyRootExpansion145()
+        {
+            bool tables=Simulator.UseTables, local=EventPlan.LocalEnabled;
+            try
+            {
+                Simulator.UseTables=true;
+                var nand=library.GetChipDescription("NAND");
+                var c=new Circuit();
+                var a=c.Input();
+                var b=c.Input();
+                var gate=c.Gate("NAND",a,b);
+                var output=c.Output(gate);
+                var host=c.Description("editable compiled root");
+                var left=new PinAddress(gate.PinOwnerID,nand.InputPins[0].ID);
+                var right=new PinAddress(gate.PinOwnerID,nand.InputPins[1].ID);
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                {
+                    var expected=new uint[23];
+                    foreach(bool enabled in new[]{false,true})
+                    {
+                        Simulator.Reset(187);
+                        Simulator.Model=model;
+                        EventPlan.LocalEnabled=enabled;
+                        var root=Simulator.BuildSimChip(host,library);
+                        var pins=root.InputPins;
+                        var audio=new SimAudio();
+                        var previous=Simulator.ExpandedRoots;
+                        var unsupported=Simulator.UnsupportedEdits;
+                        EventPlan expanded=null;
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            if(t==4 || t==11)
+                            {
+                                Check(t!=4 || Simulator.Plan.CollapsedRoot,"test root did not compile to one operation");
+                                Simulator.RemoveConnection(root,a,left);
+                                Simulator.RemoveConnection(root,t==4 ? b : a,right);
+                                Simulator.RemoveConnection(root,gate,output);
+                                Simulator.RemoveSubChip(root,gate.PinOwnerID);
+                                Simulator.AddSubChip(root,nand,library,gate.PinOwnerID,null);
+                                Simulator.AddConnection(root,a,left);
+                                Simulator.AddConnection(root,t==4 ? a : b,right);
+                                Simulator.AddConnection(root,gate,output);
+                                Simulator.ApplyModifications();
+                            }
+                            root.InputPins[0].State=(uint)(t&1);
+                            root.InputPins[1].State=(uint)((t>>1)&1);
+                            Simulator.RunSimulationStep(root,null,audio);
+                            if(!enabled) expected[t]=root.OutputPins[0].State;
+                            else if(t>=4)
+                            {
+                                expanded??=Simulator.Plan;
+                                Check(root.OutputPins[0].State==expected[t] && root.InputPins==pins &&
+                                    !expanded.CollapsedRoot && Simulator.Plan==expanded &&
+                                    Simulator.ExpandedRoots==previous+1 && Simulator.UnsupportedEdits==unsupported,
+                                    $"root expansion {model}/{t}");
+                            }
+                        }
+                    }
+                }
+            }
+            finally { Simulator.UseTables=tables; EventPlan.LocalEnabled=local; }
+        }
+
+        static void VerifyNestedTimers145()
+        {
+            bool local=EventPlan.LocalEnabled;
+            try
+            {
+                var clock=library.GetChipDescription("CLOCK");
+                var nand=library.GetChipDescription("NAND");
+                var child=new Circuit();
+                var clk=child.Gate("CLOCK");
+                child.Gate("NAND");
+                child.Output(clk);
+                var nested=child.Description("nested clock");
+                var c=new Circuit();
+                c.Output(new PinAddress(111,nested.OutputPins[0].ID));
+                var host=c.Description("nested calendar");
+                host.SubChips=new[]{new SubChipDescription{ID=111,Name=nested.Name}};
+                var lib=new ChipLibrary(new[]{nested,host},new[]{clock,nand});
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                {
+                    var expected=new (ulong hash,ulong meta,uint pcg,long draws)[48];
+                    foreach(bool enabled in new[]{false,true})
+                    {
+                        Simulator.Reset(337);
+                        Simulator.Model=model;
+                        EventPlan.LocalEnabled=enabled;
+                        var root=Simulator.BuildSimChip(host,lib);
+                        var timer=root.GetSubChipFromID(111).GetSubChipFromID(clk.PinOwnerID);
+                        var audio=new SimAudio();
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            var plan=Simulator.Plan;
+                            long before=Simulator.OrderedChildren;
+                            if(t%4==3 || t%4==0 && t>0)
+                            {
+                                long due=plan.TimerDue(timer);
+                                if(t%4==3) Simulator.AddSubChip(root,nand,lib,901,null);
+                                else Simulator.RemoveSubChip(root,901);
+                                Simulator.ApplyModifications();
+                                if(enabled) Check(plan.TimerDue(timer)==due,"nested timer lost before tick");
+                            }
+                            Simulator.RunSimulationStep(root,null,audio);
+                            if(enabled && model==PropagationModel.SimpleDLS && EventPlan.StableSections &&
+                               EventPlan.StableTimers && EventPlan.StableWires && t>=3)
+                                Check(before==Simulator.OrderedChildren,"nested order pass "+t);
+                            var state=(Digest(root,1),OrderMetadata(root,1),Simulator.Pcg,Simulator.rng.draws);
+                            if(!enabled) expected[t]=state;
+                            else Check((t==0 || plan==Simulator.Plan) && state==expected[t],$"nested timer {model}/{t}");
+                        }
+                    }
+                }
+            }
+            finally { EventPlan.LocalEnabled=local; }
         }
 
         static void VerifyUndoGroups145()
@@ -2888,9 +3705,673 @@ namespace DLS.Simulation
             finally { Simulator.Reset(); EventPlan.SparseBuses=sparse; }
         }
 
+        static void VerifyNestedBranches145()
+        {
+            if(!EventPlan.MixedEnabled || !EventPlan.StableWires || !EventPlan.StableSections ||
+               !EventPlan.StableTimers || !EventPlan.BranchWires) return;
+            using var log=new StreamWriter(folder+"/nested-branches145.csv"){AutoFlush=true};
+            log.WriteLine("padding,burst,sections,wires,ordered,checks,permutations,sparse,max_choices,hash,metadata,draws,pcg");
+            var model=Simulator.Model;
+            bool local=EventPlan.LocalEnabled,burst=Simulator.Burst;
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                var nand=library.GetChipDescription("NAND");
+                var clock=library.GetChipDescription("CLOCK");
+                var leaf=new Circuit();
+                var signal=leaf.Input();
+                var x=leaf.Gate("NAND",signal,signal);
+                var y=leaf.Gate("NAND",x,signal);
+                var z=leaf.Gate("NAND",x,x);
+                var port=leaf.Output(leaf.Gate("NAND",y,z));
+                var part=leaf.Description("branch part");
+                var lib=new ChipLibrary(new[]{part},new[]{clock,nand});
+                foreach(int padding in new[]{0,129,4096})
+                {
+                    var c=new Circuit();
+                    var a=c.Input();
+                    var b=c.Input();
+                    c.Output(c.Gate("CLOCK"));
+                    var entry=new PinAddress(8000,signal.PinOwnerID);
+                    var middle=new PinAddress(8000,port.PinOwnerID);
+                    var second=new PinAddress(8001,signal.PinOwnerID);
+                    var exit=new PinAddress(8001,port.PinOwnerID);
+                    c.Wire(a,entry);
+                    c.Wire(middle,second);
+                    var output=c.Output(exit);
+                    for(int i=0;i<padding;i++) c.Gate("NAND");
+                    var host=c.Description("branch host");
+                    host.SubChips=host.SubChips.Concat(new[]{new SubChipDescription{ID=8000,Name=part.Name},
+                        new SubChipDescription{ID=8001,Name=part.Name}}).ToArray();
+                    var expected=new (ulong hash,ulong metadata,long draws,uint pcg)[14];
+                    var immediate=new (ulong hash,ulong metadata,long draws,uint pcg)[expected.Length];
+                    foreach(int mode in new[]{0,1,2})
+                    {
+                        Simulator.Reset(303);
+                        EventPlan.LocalEnabled=mode!=0;
+                        Simulator.Burst=mode==2 && burst;
+                        var root=Simulator.BuildSimChip(host,lib);
+                        var audio=new SimAudio();
+                        EventPlan plan=null;
+                        MixedPlan mixed=null;
+                        long ordered=0,maxChoices=0;
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            switch(t)
+                            {
+                                case 1: Simulator.AddSubChip(root,nand,lib,9000,null); break;
+                                case 2: Simulator.RemoveSubChip(root,9000); break;
+                                case 3: Simulator.RemoveConnection(root,a,entry); break;
+                                case 4: Simulator.AddConnection(root,b,entry); break;
+                                case 5: Simulator.RemoveConnection(root,middle,second); break;
+                                case 6: Simulator.AddConnection(root,middle,second); break;
+                                case 7: Simulator.RemoveConnection(root,exit,output); break;
+                                case 8: Simulator.AddConnection(root,exit,output); break;
+                                case 9:
+                                    Simulator.RemoveConnection(root,b,entry);
+                                    Simulator.AddConnection(root,a,entry);
+                                    break;
+                                case 10: Simulator.AddSubChip(root,nand,lib,9000,null); break;
+                                case 11: Simulator.RemoveSubChip(root,9000); break;
+                                case 12:
+                                    Simulator.RemoveConnection(root,a,entry);
+                                    Simulator.AddConnection(root,exit,entry);
+                                    break;
+                                case 13:
+                                    Simulator.RemoveConnection(root,exit,entry);
+                                    Simulator.AddConnection(root,a,entry);
+                                    break;
+                            }
+                            Simulator.ApplyModifications();
+                            root.InputPins[0].State=(uint)(t&1);
+                            root.InputPins[1].State=1-root.InputPins[0].State;
+                            long choices=plan?.OrderChoices??0;
+                            Simulator.RunSimulationStep(root,null,audio);
+                            var first=(Digest(root,1),OrderMetadata(root,1),Simulator.rng.draws,Simulator.Pcg);
+                            if(mode==0) immediate[t]=first;
+                            else Check(first==immediate[t],$"nested first tick {padding}/{mode}/{t} {first} vs {immediate[t]}");
+                            int left=5;
+                            while(left>0) left-=Simulator.RunBatch(root,null,audio,left);
+                            var state=(Digest(root,1),OrderMetadata(root,1),Simulator.rng.draws,Simulator.Pcg);
+                            if(mode==0) { expected[t]=state; continue; }
+                            if(t>=12)
+                            {
+                                Check(Simulator.OrderedChildren>ordered && state==expected[t],
+                                      $"nested feedback {padding}/{mode}/{t} {state} vs {expected[t]}");
+                                continue;
+                            }
+                            if(t==0)
+                            {
+                                ordered=Simulator.OrderedChildren;
+                                plan=Simulator.Plan;
+                                mixed=plan.Mixed;
+                            }
+                            maxChoices=Math.Max(maxChoices,plan.OrderChoices-choices);
+                            Check(state==expected[t] && plan==Simulator.Plan && mixed!=null && mixed==plan.Mixed &&
+                                  Simulator.OrderedChildren==ordered,
+                                  $"nested branch {padding}/{mode}/{t} plan={plan==Simulator.Plan}/{mixed==plan.Mixed} ordered={Simulator.OrderedChildren-ordered} {state} vs {expected[t]}");
+                            if(t!=11) continue;
+                            Check(plan.NestedChecks==1 && plan.NestedPermutations>0 && mixed.EditedSections==4 &&
+                                  mixed.EditedWires==8 && (padding==0 || !EventPlan.SparseOrder || plan.SparsePermutations>0 && maxChoices<=24),
+                                  $"nested order {plan.NestedChecks}/{plan.NestedPermutations}/{mixed.EditedSections}/{mixed.EditedWires}");
+                            var last=expected[t];
+                            log.WriteLine($"{padding},{mixed.BurstExecuted},{mixed.EditedSections},{mixed.EditedWires},{Simulator.OrderedChildren-ordered},{plan.NestedChecks},{plan.NestedPermutations},{plan.SparsePermutations},{maxChoices},{last.hash:x16},{last.metadata:x16},{last.draws},{last.pcg}");
+                        }
+                    }
+                }
+            }
+            finally { Simulator.Reset(); EventPlan.LocalEnabled=local; Simulator.Burst=burst; Simulator.Model=model; }
+        }
+
+        static void VerifyMixedSections145()
+        {
+            if(!EventPlan.MixedEnabled || !EventPlan.StableWires || !EventPlan.StableSections ||
+               !EventPlan.StableTimers) return;
+            using var log=new StreamWriter(folder+"/mixed-sections145.csv"){AutoFlush=true};
+            log.WriteLine("base_ranks,burst,edits,appended,links,ordered,hash,metadata,draws,pcg");
+            var model=Simulator.Model;
+            bool local=EventPlan.LocalEnabled,burst=Simulator.Burst;
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                var nand=library.GetChipDescription("NAND");
+                var clock=library.GetChipDescription("CLOCK");
+                var pulse=library.GetChipDescription("PULSE");
+                var tri=library.GetChipDescription("3-STATE BUFFER");
+                const int first=70000;
+                const int width=70;
+                foreach(int size in new[]{4,62,63,64,65,4096})
+                {
+                    var c=new Circuit();
+                    var input=c.Input();
+                    var result=c.Output(input);
+                    var original=c.Gate("CLOCK");
+                    for(int i=2;i<size;i++) c.Gate("NAND");
+                    var desc=c.Description("section batches");
+                    desc.Wires=Array.Empty<WireDescription>();
+                    var expected=new (ulong hash,ulong metadata,long draws,uint pcg,long due)[17];
+                    foreach(int mode in new[]{0,1,2})
+                    {
+                        Simulator.Reset(303);
+                        EventPlan.LocalEnabled=mode!=0;
+                        Simulator.Burst=mode==2 && burst;
+                        var root=Simulator.BuildSimChip(desc,library);
+                        var audio=new SimAudio();
+                        MixedPlan firstPlan=null;
+                        long ordered=0;
+                        int changes=0;
+                        ChipDescription current=null;
+                        void Change(ChipDescription part,bool add)
+                        {
+                            if(add) Simulator.AddSubChip(root,part,library,first,part==pulse ? new uint[]{11,0,0} : null);
+                            foreach(var pin in part.InputPins)
+                            {
+                                var target=new PinAddress(first,pin.ID);
+                                if(add) Simulator.AddConnection(root,input,target);
+                                else Simulator.RemoveConnection(root,input,target);
+                            }
+                            var source=new PinAddress(first,part.OutputPins[0].ID);
+                            if(add) Simulator.AddConnection(root,source,result);
+                            else
+                            {
+                                Simulator.RemoveConnection(root,source,result);
+                                Simulator.RemoveSubChip(root,first);
+                            }
+                            changes++;
+                        }
+                        for(int t=0;t<expected.Length;t++)
+                        {
+                            if(t>0 && t<=8)
+                            {
+                                if(current!=null) Change(current,false);
+                                current=(t%4) switch { 1=>pulse,2=>clock,3=>tri,_=>nand };
+                                Change(current,true);
+                            }
+                            if(t==9)
+                            {
+                                Change(current,false);
+                                current=null;
+                                Simulator.RemoveSubChip(root,original.PinOwnerID);
+                                changes++;
+                            }
+                            if(t==10)
+                            {
+                                Simulator.AddSubChip(root,clock,library,original.PinOwnerID,null);
+                                changes++;
+                            }
+                            if(t>=11 && t<=14)
+                            {
+                                for(int j=0;j<width;j++)
+                                {
+                                    if(t%2==1) Simulator.AddSubChip(root,nand,library,first+j,null);
+                                    else Simulator.RemoveSubChip(root,first+(j*31)%width);
+                                    changes++;
+                                }
+                            }
+                            if(t==15) Change(current=pulse,true);
+                            if(t==16) { Change(current,false); current=null; }
+                            Simulator.ApplyModifications();
+                            root.InputPins[0].State=(uint)(t&1);
+                            Simulator.RunSimulationStep(root,null,audio);
+                            int left=6;
+                            while(left>0) left-=Simulator.RunBatch(root,null,audio,left);
+                            var state=(Digest(root,1),OrderMetadata(root,1),Simulator.rng.draws,Simulator.Pcg,
+                                current==pulse ? root.GetSubChipFromID(first).PulseDue : -1);
+                            if(mode==0) { expected[t]=state; continue; }
+                            if(t==0) ordered=Simulator.OrderedChildren;
+                            var mixed=Simulator.Plan.Mixed;
+                            firstPlan??=mixed;
+                            Check(state==expected[t] && firstPlan!=null && firstPlan==mixed &&
+                                  mixed.EditedSections==changes && Simulator.OrderedChildren==ordered,
+                                  $"mixed section {size}/{mode}/{t} changes={changes}/{mixed?.EditedSections} {state} vs {expected[t]}");
+                            if(t==16)
+                            {
+                                Check(mixed.AppendedRanks==width+3,"mixed ranks not recycled");
+                                log.WriteLine($"{size},{mixed.BurstExecuted},{changes},{mixed.AppendedRanks},{mixed.EditedWires},{Simulator.OrderedChildren-ordered},{state.Item1:x16},{state.Item2:x16},{state.Item3},{state.Item4}");
+                            }
+                        }
+                    }
+                }
+            }
+            finally { Simulator.Reset(); EventPlan.LocalEnabled=local; Simulator.Burst=burst; Simulator.Model=model; }
+        }
+
+        static void VerifyMixedWireUpdates145()
+        {
+            if(!EventPlan.MixedEnabled || !EventPlan.StableWires || !EventPlan.StableTimers) return;
+            bool local=EventPlan.LocalEnabled,burst=Simulator.Burst;
+            var model=Simulator.Model;
+            using var log=new StreamWriter(folder+"/mixed-wire-updates145.csv"){AutoFlush=true};
+            log.WriteLine("size,burst,edits,overflow_slots,hash,metadata,draws,pcg");
+            try
+            {
+                Simulator.Model=PropagationModel.SimpleDLS;
+                var nand=library.GetChipDescription("NAND");
+                foreach(int size in new[]{17,129,4097})
+                {
+                    var c=new Circuit();
+                    var a=c.Input();
+                    var b=c.Input();
+                    c.Output(c.Gate("CLOCK"));
+                    var targets=new PinAddress[17];
+                    for(int i=0;i<size;i++)
+                    {
+                        var gate=c.Gate("NAND",a,b);
+                        if(i<17)
+                        {
+                            targets[i]=new PinAddress(gate.PinOwnerID,nand.InputPins[1].ID);
+                            c.Output(gate);
+                        }
+                    }
+                    var desc=c.Description("mixed route edits");
+                    var expected=new (ulong hash,ulong metadata,long draws,uint pcg)[9];
+                    foreach(int mode in new[]{0,1,2})
+                    {
+                        Simulator.Reset(987);
+                        Simulator.Burst=mode==2 && burst;
+                        EventPlan.LocalEnabled=mode!=0;
+                        var root=Simulator.BuildSimChip(desc,library);
+                        var audio=new SimAudio();
+                        MixedPlan first=null;
+                        for(int pass=0;pass<expected.Length;pass++)
+                        {
+                            if(pass!=0)
+                            {
+                                for(int i=0;i<17;i++)
+                                {
+                                    var target=targets[(i*7+pass)%17];
+                                    if((pass&1)==1) Simulator.RemoveConnection(root,pass%4==1 ? b : a,target);
+                                    else Simulator.AddConnection(root,pass%4==2 ? a : b,target);
+                                }
+                                Simulator.ApplyModifications();
+                            }
+                            root.InputPins[0].State=(uint)(pass&1);
+                            root.InputPins[1].State=1-root.InputPins[0].State;
+                            Simulator.RunSimulationStep(root,null,audio);
+                            int left=7;
+                            while(left>0) left-=Simulator.RunBatch(root,null,audio,left);
+                            var state=(Digest(root,1),OrderMetadata(root,1),Simulator.rng.draws,Simulator.Pcg);
+                            if(mode==0) { expected[pass]=state; continue; }
+                            var mixed=Simulator.Plan.Mixed;
+                            first??=mixed;
+                            Check(first!=null && first==mixed && mixed.EditedWires==pass*17 &&
+                                mixed.AddedSlots==(pass<2 ? 0 : 17) && state==expected[pass],
+                                $"mixed update {size}/{mode}/{pass} edits={mixed?.EditedWires} {state} vs {expected[pass]}");
+                            if(pass==8) log.WriteLine($"{size},{mixed.BurstExecuted},{mixed.EditedWires},{mixed.AddedSlots},{state.Item1:x16},{state.Item2:x16},{state.Item3},{state.Item4}");
+                        }
+                    }
+                }
+            }
+            finally { Simulator.Reset(); EventPlan.LocalEnabled=local; Simulator.Burst=burst; Simulator.Model=model; }
+        }
+
+        static void VerifyDependencyRollback145()
+        {
+            var clock=library.GetChipDescription("CLOCK");
+            var ram=library.GetChipDescription("dev.RAM-8");
+            ChipDescription Parent(bool added)
+            {
+                var c=new Circuit();
+                c.Output(c.Gate("CLOCK"));
+                if(added) c.Gate("dev.RAM-8");
+                return c.Description("memory owner");
+            }
+            foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+            {
+                Simulator.Reset(991);
+                Simulator.Model=model;
+                var old=Parent(false);
+                var lib=new ChipLibrary(new[]{old},new[]{clock,ram});
+                var desc=new Circuit().Description("memory host");
+                desc.SubChips=new[]{new SubChipDescription{ Name=old.Name,ID=50 }};
+                var root=Simulator.BuildSimChip(desc,lib);
+                var audio=new SimAudio();
+                Simulator.RunSimulationStep(root,null,audio);
+                var parent=root.GetSubChipFromID(50);
+                var check=Simulator.Plan.CheckpointWork();
+                long revision=Simulator.Revision,draws=Simulator.rng.draws;
+                lib.NotifyChipSaved(Parent(true));
+                void Queue()
+                {
+                    Simulator.AddSubChip(root,ram,lib,91,null);
+                    Simulator.RefreshDependencies(root,lib,desc.SubChips);
+                    Simulator.AddSubChip(root,ram,lib,92,null);
+                }
+                Queue();
+                int faults=0;
+                Simulator.EditFault=()=>
+                {
+                    if(++faults!=2) return;
+                    // A later frame must survive rejection of the old prefix.
+                    Simulator.AddSubChip(root,clock,lib,93,null);
+                    throw new ApplicationException("interrupted dependency");
+                };
+                try { Simulator.ApplyModifications(); }
+                catch(ApplicationException e) when(e.Message=="interrupted dependency") { }
+                finally { Simulator.EditFault=null; }
+                Check(faults==2 && Simulator.PendingEditCount==1 && Simulator.Revision==revision &&
+                    Simulator.rng.draws==draws && check() && root.SubChips.Length==1 &&
+                    root.GetSubChipFromID(50)==parent && parent.SubChips.Length==1,"dependency rollback "+model);
+                Simulator.ApplyModifications();
+                Check(root.TryGetSubChipFromID(93).success && !root.TryGetSubChipFromID(92).success,
+                    "wrong prefix survived");
+                var random=Simulator.rng.Fork();
+                var refRam=lib.Compiler.CompileDependency(ram.Name);
+                var expected=new[]{91,3,92}.Select(id=>
+                    DefinitionCompiler.Instantiate(refRam,id,null,random:random).InternalState).ToArray();
+                Queue();
+                Simulator.ApplyModifications();
+                Check(Simulator.Revision==revision+2 && Simulator.rng.draws==random.draws &&
+                    root.GetSubChipFromID(91).InternalState.SequenceEqual(expected[0]) &&
+                    parent.GetSubChipFromID(3).InternalState.SequenceEqual(expected[1]) &&
+                    root.GetSubChipFromID(92).InternalState.SequenceEqual(expected[2]),"RAM initialization order "+model);
+            }
+        }
+
+        static void VerifyLibraryDeletion145()
+        {
+            var previous=Project.ActiveProject;
+            bool pack=Simulator.Pack;
+            bool background=Array.IndexOf(Environment.GetCommandLineArgs(),"-syncEdits")<0;
+            using var log=new StreamWriter(folder+"/library-deletion145.csv"){AutoFlush=true};
+            log.WriteLine("padding,parents,worker,rollback,stale,branches,ui_us,worker_us,commit_us,worker_bytes,json_bytes");
+            try
+            {
+                foreach(int padding in new[]{0,4096})
+                {
+                    var leafCircuit=new Circuit();
+                    var signal=leafCircuit.Input();
+                    leafCircuit.Output(signal);
+                    var leaf=leafCircuit.Description("leaf");
+                    ChipDescription Parent(string name)
+                    {
+                        var c=new Circuit();
+                        var input=c.Input();
+                        c.Wire(input,new PinAddress(9000,signal.PinOwnerID));
+                        c.Output(input);
+                        c.Output(input);
+                        for(int i=0;i<padding;i++) c.Gate("NAND");
+                        var result=c.Description(name);
+                        result.SubChips=result.SubChips.Concat(new[]{new SubChipDescription{ID=9000,Name="LEAF"},
+                            new SubChipDescription{ID=9001,Name=leaf.Name}}).ToArray();
+                        for(int i=0;i<3;i++)
+                        {
+                            ref var wire=ref result.Wires[i];
+                            wire.Points=new UnityEngine.Vector2[]{new(i,0),new(i+1,1),new(0,0)};
+                            wire.ConnectedWireSegmentIndex=i==0 ? -1 : 1;
+                            if(i==0) continue;
+                            wire.ConnectionType=WireConnectionType.ToWireSource;
+                            wire.ConnectedWireIndex=i-1;
+                        }
+                        return result;
+                    }
+                    var left=Parent("left");
+                    var right=Parent("right");
+                    var host=new Circuit().Description("unrelated");
+                    var lib=new ChipLibrary(new[]{leaf,left,right,host},new[]{library.GetChipDescription("NAND")});
+                    var settings=new ProjectDescription { ProjectName="isolated",DeterministicSeed=9,
+                        AllCustomChipNames=lib.GetAllCustomChipNames(),
+                        StarredList=new List<StarredItem>{new("leaf",false),new("leaf",true)},
+                        ChipCollections=new List<ChipCollection>{new("leaf","leaf","right")} };
+                    var project=new Project(settings,lib);
+                    var originalIds=lib.GetChildIds(left,"NAND");
+                    var dev=new DevChipInstance();
+                    project.SetNewActiveDevChip(dev);
+                    string dir=Path.Combine(folder,"deletion-"+padding);
+                    string chips=Path.Combine(dir,"Chips");
+                    Directory.CreateDirectory(chips);
+                    string PathOf(ChipDescription d)=>Path.Combine(chips,d.Name+".json");
+                    string manifest=Path.Combine(dir,"ProjectDescription.json");
+                    string saved=Serializer.SerializeProjectDescription(settings);
+                    string original=Serializer.SerializeChipDescription(left);
+                    File.WriteAllText(manifest,saved);
+                    File.WriteAllText(PathOf(left),original);
+                    File.WriteAllText(PathOf(right),Serializer.SerializeChipDescription(right));
+                    void Unchanged()
+                    {
+                        Check(lib.GetChipDescription("left")==left && lib.HasChip("leaf") &&
+                              File.ReadAllText(PathOf(left))==original && File.ReadAllText(manifest)==saved &&
+                              !Directory.EnumerateFiles(dir,"*.tmp*",SearchOption.AllDirectories).Any(),
+                              "partial deletion or leaked files");
+                    }
+                    // A missing source fails only after all parent files and the manifest were replaced.
+                    project.BeginChipDeletion("leaf",dir);
+                    bool failed=false;
+                    try { project.FinishChipDeletion(true); }
+                    catch(IOException) { failed=true; }
+                    Check(failed,"missing deletion source");
+                    Unchanged();
+                    File.WriteAllText(PathOf(leaf),Serializer.SerializeChipDescription(leaf));
+                    project.BeginChipDeletion("leaf",dir);
+                    lib.NotifyChipSaved(host);
+                    bool stale=false;
+                    try { project.FinishChipDeletion(true); }
+                    catch(InvalidOperationException) { stale=true; }
+                    Check(stale && File.Exists(PathOf(leaf)),"stale deletion");
+                    Unchanged();
+                    project.BeginChipDeletion("leaf",dir);
+                    dev.AddNewSubChip(new SubChipInstance(library.GetChipDescription("NAND"),
+                        new SubChipDescription {ID=8000,Name="NAND"}),false);
+                    bool edited=false;
+                    try { project.FinishChipDeletion(true); }
+                    catch(InvalidOperationException) { edited=true; }
+                    Check(edited && dev.ContainsPlacement("NAND") && File.Exists(PathOf(leaf)),"stale editor");
+                    Unchanged();
+                    project.BeginChipDeletion("leaf",dir);
+                    var collection=project.description.ChipCollections.Single();
+                    collection.Chips.Add("left");
+                    bool regrouped=false;
+                    try { project.FinishChipDeletion(true); }
+                    catch(InvalidOperationException) { regrouped=true; }
+                    Check(regrouped && collection.Chips.Last()=="left" && File.Exists(PathOf(leaf)),"stale collection");
+                    Unchanged();
+                    collection.Chips.RemoveAt(collection.Chips.Count-1);
+                    int editor=System.Threading.Thread.CurrentThread.ManagedThreadId;
+                    int worker=editor;
+                    using var entered=new System.Threading.AutoResetEvent(false);
+                    using var resume=new System.Threading.AutoResetEvent(false);
+                    if(background) project.DeletionBarrier=()=>
+                    {
+                        worker=System.Threading.Thread.CurrentThread.ManagedThreadId;
+                        entered.Set();
+                        if(!resume.WaitOne(10000)) throw new TimeoutException("deletion barrier");
+                    };
+                    long start=Stopwatch.GetTimestamp();
+                    project.BeginChipDeletion("LEAF",dir);
+                    long ui=Stopwatch.GetTimestamp()-start;
+                    if(background)
+                    {
+                        try
+                        {
+                            Check(entered.WaitOne(10000) && worker!=editor && !project.FinishChipDeletion(),
+                                  "library update blocked the editor");
+                            Unchanged();
+                        }
+                        finally { resume.Set(); }
+                    }
+                    var timeout=Stopwatch.StartNew();
+                    long commit;
+                    while(true)
+                    {
+                        start=Stopwatch.GetTimestamp();
+                        if(project.FinishChipDeletion()) { commit=Stopwatch.GetTimestamp()-start; break; }
+                        Check(timeout.ElapsedMilliseconds<10000,"library update timeout");
+                        System.Threading.Thread.Sleep(1);
+                    }
+                    var current=Serializer.DeserializeProjectDescription(File.ReadAllText(manifest));
+                    if(padding>0)
+                        Check(ReferenceEquals(lib.GetChildIds(lib.GetChipDescription("left"),"NAND"),originalIds) &&
+                              lib.GetDirectParentChips("NAND").SequenceEqual(new[]{lib.GetChipDescription("left"),lib.GetChipDescription("right")}),
+                              "unchanged placement IDs rebuilt");
+                    Check(!lib.HasChip(leaf.Name) && lib.GetChipDescription(host.Name)==host &&
+                          lib.GetDirectParentChips("leaf").Length==0 && current.StarredList.Single().IsCollection &&
+                          current.ChipCollections.Single().Chips.Single()=="right" && current.AllCustomChipNames.SequenceEqual(lib.GetAllCustomChipNames()) &&
+                          File.Exists(Path.Combine(dir,"Deleted Chips","leaf.json")) && !File.Exists(PathOf(leaf)) &&
+                          !Directory.EnumerateFiles(dir,"*.tmp*",SearchOption.AllDirectories).Any(),"library publication");
+                    foreach(var before in new[]{left,right})
+                    {
+                        var disk=Serializer.DeserializeChipDescription(File.ReadAllText(PathOf(before)));
+                        var main=disk.Wires[0];
+                        var branch=disk.Wires[1];
+                        Check(before.Wires.Length==3 && before.SubChips.Length==padding+2 && disk.SubChips.Length==padding &&
+                              disk.Wires.Length==2 && main.ConnectionType==WireConnectionType.ToPins && main.ConnectedWireIndex==-1 &&
+                              main.Points.SequenceEqual(before.Wires[0].Points.Take(2).Concat(before.Wires[1].Points)) &&
+                              branch.ConnectedWireIndex==0 && branch.ConnectedWireSegmentIndex==3 &&
+                              Serializer.SerializeChipDescription(disk)==Serializer.SerializeChipDescription(lib.GetChipDescription(before.Name)),
+                              "wire branch reindex");
+                        if(padding==0) Check(!DevChipInstance.LoadFromDescriptionTest(disk,lib).anyElementFailedToLoad,
+                                              "deleted parent reload");
+                    }
+                    double us=1e6/Stopwatch.Frequency;
+                    log.WriteLine($"{padding},2,{worker!=editor},{failed},{stale},2,{ui*us:F2},{project.DeletionWorkerTicks*us:F2},{commit*us:F2},{(allocationCounter?project.DeletionWorkerBytes:-1)},{project.DeletionJsonBytes}");
+                }
+            }
+            finally { Project.ActiveProject=previous; Simulator.Pack=pack; Simulator.Reset(); }
+        }
+
+        static void VerifyBackgroundDependencies145()
+        {
+            if(Array.IndexOf(Environment.GetCommandLineArgs(),"-syncEdits")>=0) return;
+            using var log=new StreamWriter(folder+"/dependency-worker145.csv"){AutoFlush=true};
+            log.WriteLine("model,padding,placements,removed,revision_delta,ui_us,worker_us,commit_us");
+            var previous=Project.ActiveProject;
+            bool pack=Simulator.Pack;
+            var nand=library.GetChipDescription("NAND");
+            var clock=library.GetChipDescription("CLOCK");
+            var memory=library.GetChipDescription("dev.RAM-8");
+            var inner=new Circuit();
+            inner.Output(inner.Gate("NAND"));
+            var leaf=inner.Description("removed child");
+            ChipDescription Parent()
+            {
+                var c=new Circuit();
+                c.Output(c.Gate("CLOCK"));
+                var d=c.Description("dependent");
+                d.SubChips=d.SubChips.Append(new SubChipDescription {ID=300,Name=leaf.Name}).ToArray();
+                return d;
+            }
+            try
+            {
+                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
+                foreach(int padding in new[]{0,4096})
+                {
+                    var parent=Parent();
+                    var circuit=new Circuit();
+                    var ram=circuit.Gate("dev.RAM-8");
+                    circuit.Output(new PinAddress(5010,parent.OutputPins[0].ID));
+                    for(int i=0;i<padding;i++) circuit.Gate("NAND");
+                    var host=circuit.Description("dependency worker");
+                    foreach(int id in new[]{5010,5011})
+                        host.SubChips=host.SubChips.Append(new SubChipDescription { ID=id,Name=parent.Name }).ToArray();
+                    for(int i=0;i<host.Wires.Length;i++) host.Wires[i].Points=new UnityEngine.Vector2[2];
+                    var lib=new ChipLibrary(new[]{host,parent,leaf},new[]{clock,memory,nand});
+                    var settings=new ProjectDescription {ProjectName="MainTest",Propagation=model,
+                        Prefs_SimPaused=true,DeterministicSeed=217,StarredList=new(),ChipCollections=new(),
+                        AllCustomChipNames=lib.GetAllCustomChipNames()};
+                    string dir=Path.Combine(folder,$"dependency-{model}-{padding}");
+                    Directory.CreateDirectory(Path.Combine(dir,"Chips"));
+                    foreach(var chip in new[]{leaf,parent})
+                        File.WriteAllText(Path.Combine(dir,"Chips",chip.Name+".json"),Serializer.SerializeChipDescription(chip));
+                    File.WriteAllText(Path.Combine(dir,"ProjectDescription.json"),Serializer.SerializeProjectDescription(settings));
+                    var project=new Project(settings,lib){audioState=new AudioState()};
+                    lib.CacheDirectory=null;
+                    lib.InvalidatePlans();
+                    Simulator.Model=model;
+                    var (dev,failed)=DevChipInstance.LoadFromDescriptionTest(host,lib);
+                    Check(!failed,"dependency worker load");
+                    var root=Simulator.BuildSimChip(host,lib);
+                    dev.SetSimChip(root);
+                    project.SetNewActiveDevChip(dev);
+                    Simulator.Prepare(root);
+                    var plan=Simulator.Plan;
+                    var data=root.GetSubChipFromID(ram.PinOwnerID).InternalState;
+                    var retained=root.GetSubChipFromID(5010);
+                    long revision=Simulator.Revision;
+                    using var started=new System.Threading.AutoResetEvent(false);
+                    using var resume=new System.Threading.AutoResetEvent(false);
+                    int editor=System.Threading.Thread.CurrentThread.ManagedThreadId;
+                    int worker=editor;
+                    bool held=true;
+                    // Stop after the actual relink, before the commit. A UI frame
+                    // must be able to add another command without a partial view.
+                    int faults=0;
+                    Simulator.EditFault=()=>
+                    {
+                        if(++faults!=2) return;
+                        worker=System.Threading.Thread.CurrentThread.ManagedThreadId;
+                        held=System.Threading.Monitor.IsEntered(project.Boundary);
+                        started.Set();
+                        if(!resume.WaitOne(10000)) throw new TimeoutException("dependency release");
+                    };
+                    long ui=0;
+                    using(project.EnterFrame())
+                    {
+                        project.StartSimulation();
+                        dev.AddNewSubChip(new SubChipInstance(nand,new SubChipDescription {ID=6000,Name=nand.Name}),false);
+                        var affected=project.AffectedPlacements(dev,leaf.Name);
+                        Check(affected.Length==2 && affected[0].ID==5010 && affected[1].ID==5011,"placement index");
+                        long begin=Stopwatch.GetTimestamp();
+                        project.BeginChipDeletion(leaf.Name,dir);
+                        ui=Stopwatch.GetTimestamp()-begin;
+                        var limit=Stopwatch.StartNew();
+                        while(true)
+                        {
+                            begin=Stopwatch.GetTimestamp();
+                            if(project.FinishChipDeletion()) { ui+=Stopwatch.GetTimestamp()-begin; break; }
+                            Check(limit.ElapsedMilliseconds<10000,"parent file preparation");
+                            System.Threading.Thread.Sleep(1);
+                        }
+                        dev.AddNewSubChip(new SubChipInstance(nand,new SubChipDescription {ID=6001,Name=nand.Name}),false);
+                    }
+                    try
+                    {
+                        Check(started.WaitOne(10000),"dependency not prepared "+project.Diagnostic);
+                        using(project.EnterFrame(true))
+                        {
+                            Check(worker!=editor && !held && Simulator.Revision==revision && dev.PublishedRevision==0,
+                                "definition on editor thread or early commit");
+                            dev.AddNewSubChip(new SubChipInstance(nand,new SubChipDescription {ID=6002,Name=nand.Name}),false);
+                        }
+                        resume.Set();
+                        using(project.EnterFrame())
+                        {
+                            Check(project.Diagnostic==null && plan==Simulator.Plan && Simulator.Revision==revision+1 &&
+                                project.MergedEditBatches==1 && plan.RelinkedRemovals==2 && project.CompletedTick==0 &&
+                                root.GetSubChipFromID(5010)==retained && !retained.TryGetSubChipFromID(300).success &&
+                                !root.GetSubChipFromID(5011).TryGetSubChipFromID(300).success &&
+                                root.GetSubChipFromID(ram.PinOwnerID).InternalState==data &&
+                                Enumerable.Range(6000,3).All(id=>root.TryGetSubChipFromID(id).success),
+                                "merged definition failed "+project.Diagnostic);
+                            double us=1e6/Stopwatch.Frequency;
+                            log.WriteLine($"{model},{padding},2,{plan.RelinkedRemovals},{Simulator.Revision-revision},{ui*us:F2},{project.EditPreparationTicks*us:F2},{project.EditCommitTicks*us:F2}");
+                            project.advanceSingleSimStep=true;
+                        }
+                        var timeout=Stopwatch.StartNew();
+                        while(true)
+                        {
+                            using(project.EnterFrame())
+                            {
+                                Check(project.Diagnostic==null && timeout.ElapsedMilliseconds<10000,"dependency step "+project.Diagnostic);
+                                if(project.CompletedTick==1)
+                                {
+                                    Check(dev.PublishedRevision==revision+1 && plan==Simulator.Plan,"dependency view");
+                                    break;
+                                }
+                            }
+                            System.Threading.Thread.Sleep(1);
+                        }
+                    }
+                    finally { resume.Set(); Simulator.EditFault=null; project.NotifyExit(); }
+                }
+            }
+            finally { Project.ActiveProject=previous; Simulator.Pack=pack; }
+        }
+
         static void VerifyBackgroundEdits145()
         {
             if(Array.IndexOf(Environment.GetCommandLineArgs(),"-syncEdits")>=0) return;
+            using var phases=new StreamWriter(folder+"/edit-phases145.csv"){AutoFlush=true};
+            phases.WriteLine("model,ui_us,worker_us,commit_us,view_us,worker_bytes,batches,input_frames");
             var previous=Project.ActiveProject;
             bool pack=Simulator.Pack;
             try
@@ -2901,6 +4382,7 @@ namespace DLS.Simulation
                     var clock=library.GetChipDescription("CLOCK");
                     var c=new Circuit();
                     c.Output(c.Gate("CLOCK"));
+                    c.Output(c.Input());
                     var desc=c.Description("edit barrier");
                     var lib=new ChipLibrary(new[]{desc},new[]{nand,clock});
                     var settings=new ProjectDescription {ProjectName="MainTest",Propagation=model,
@@ -2910,6 +4392,8 @@ namespace DLS.Simulation
                     lib.InvalidatePlans();
                     Simulator.Model=model;
                     var dev=new DevChipInstance();
+                    var input=new DevPinInstance(desc.InputPins[0],true);
+                    dev.AddNewDevPin(input,true);
                     dev.SetSimChip(Simulator.BuildSimChip(desc,lib));
                     project.SetNewActiveDevChip(dev);
                     Simulator.Prepare(dev.SimChip);
@@ -2923,19 +4407,23 @@ namespace DLS.Simulation
                     };
                     var child=new SubChipInstance(nand,new SubChipDescription{Name=nand.Name,ID=9001});
                     dev.AddNewSubChip(child,false);
+                    long revision=Simulator.Revision;
                     project.StartSimulation();
                     try
                     {
                         Check(started.WaitOne(10000),"first edit not started");
+                        long ui=Stopwatch.GetTimestamp();
                         using(project.EnterFrame(true))
                         {
+                            input.Pin.PlayerInputState=1;
                             dev.DeleteSubChip(child);
                             dev.AddNewSubChip(new SubChipInstance(clock,new SubChipDescription{Name=clock.Name,ID=9001}),false);
                         }
+                        ui=Stopwatch.GetTimestamp()-ui;
                         resume.Set();
                         Check(started.WaitOne(10000),"superseding edit not started");
                         using(project.EnterFrame(true))
-                            Check(dev.PublishedRevision==0 && project.CompletedTick==0,"partial edit published");
+                            Check(Simulator.Revision==revision && dev.PublishedRevision==0 && project.CompletedTick==0,"partial edit published");
                         resume.Set();
                         var watch=Stopwatch.StartNew();
                         bool stepped=false;
@@ -2946,13 +4434,19 @@ namespace DLS.Simulation
                                 if(project.Diagnostic!=null) throw new Exception(project.Diagnostic);
                                 if(!stepped && dev.PublishedRevision==Simulator.Revision)
                                 {
-                                    Check(project.MergedEditBatches==1 && Simulator.simulationFrame==0 &&
-                                        dev.SimChip.GetSubChipFromID(9001).ChipType==ChipType.Clock,"stale paused view");
+                                    Check(Simulator.Revision==revision+1 && project.MergedInputFrames==1 &&
+                                        project.MergedEditBatches==1 && Simulator.simulationFrame==0 &&
+                                        dev.SimChip.GetSubChipFromID(9001).ChipType==ChipType.Clock,
+                                        $"stale paused view {model}, revisions {revision}/{Simulator.Revision}, inputs {project.MergedInputFrames}, batches {project.MergedEditBatches}, tick {Simulator.simulationFrame}");
+                                    double us=1e6/Stopwatch.Frequency;
+                                    Check(project.EditPreparationTicks>0 && project.EditViewTicks>0,"unmeasured edit");
+                                    phases.WriteLine($"{model},{ui*us:F2},{project.EditPreparationTicks*us:F2},{project.EditCommitTicks*us:F2},{project.EditViewTicks*us:F2},{(allocationCounter?project.EditWorkerBytes:-1)},{project.MergedEditBatches+1},{project.MergedInputFrames}");
                                     project.advanceSingleSimStep=stepped=true;
                                 }
                                 if(project.CompletedTick==1)
                                 {
-                                    Check(stepped && plan==Simulator.Plan,"worker replaced local plan");
+                                    Check(stepped && plan==Simulator.Plan && dev.SimChip.OutputPins[1].State==1,
+                                        "worker lost a pending input or replaced local plan");
                                     break;
                                 }
                             }
@@ -3085,7 +4579,7 @@ namespace DLS.Simulation
                             int due=0;
                             if(mode==2 && prior!=null)
                             {
-                                if(capacity==prior.OrderedCapacity) Check(retained(),"replaced timer storage");
+                                Check(retained(),"replaced timer storage");
                                 int active=0;
                                 foreach(var child in root.SubChips)
                                 {

@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Threading;
+using System.Threading.Tasks;
 using DLS.Description;
 using DLS.Graphics;
 using DLS.SaveSystem;
@@ -65,6 +66,8 @@ namespace DLS.Game
 #if SIM_TEST || UNITY_EDITOR
 		internal Action EditBarrier;
 		internal int MergedEditBatches;
+		internal long MergedInputFrames;
+		internal long EditPreparationTicks,EditCommitTicks,EditViewTicks,EditWorkerBytes;
 #endif
 		ulong pendingKeys;
 		public long CompletedTick { get; private set; }
@@ -215,6 +218,9 @@ namespace DLS.Game
 		void PublishView()
 		{
 			if (IsOpening) return;
+#if SIM_TEST || UNITY_EDITOR
+			long startedView=Stopwatch.GetTimestamp();
+#endif
 			publicationRequested = false;
 			Simulator.ApplyModifications();
 			// A native child's slot range is bound when its parent is visited.
@@ -223,6 +229,9 @@ namespace DLS.Game
 			viewPath.Clear();
 			ViewedSimChip.IndexView();
 			ViewedChip.UpdateStateFromSim(ViewedSimChip, !CanEditViewedChip);
+#if SIM_TEST || UNITY_EDITOR
+			EditViewTicks=Stopwatch.GetTimestamp()-startedView;
+#endif
 		}
 
 		public void StartSimulation()
@@ -316,7 +325,7 @@ namespace DLS.Game
 			// (same thing if saving a new version of it)
 			if (ViewedChip.LastSavedDescription != null && saveMode != SaveMode.SaveAs)
 			{
-				UpdateAndSaveAffectedChips(ViewedChip.LastSavedDescription, saveChipDescription, false);
+				UpdateAndSaveAffectedChips(ViewedChip.LastSavedDescription, saveChipDescription);
 			}
 
 			if (saveMode is SaveMode.Rename)
@@ -461,30 +470,109 @@ namespace DLS.Game
 			ledChip.InternalData[0] = colIndex;
 		}
 
+		sealed class PendingDeletion
+		{
+			internal string Name;
+			internal DevChipInstance Owner;
+			internal long LibraryVersion,OwnerVersion;
+			internal ProjectDescription Before;
+			internal StarredItem[] Starred;
+			internal (string name,bool open,string[] chips)[] Collections;
+			internal Task<Saver.ChipDeletion> Preparation;
+
+			// The project struct holds mutable lists. A change inside a list
+			// does not change the reference compared by ValueType.Equals.
+			internal bool Matches(ProjectDescription current)
+			{
+				if(!current.Equals(Before) || current.StarredList.Count!=Starred.Length ||
+				   current.ChipCollections.Count!=Collections.Length) return false;
+				for(int i=0;i<Starred.Length;i++)
+				{
+					var item=current.StarredList[i];
+					if(item.Name!=Starred[i].Name || item.IsCollection!=Starred[i].IsCollection) return false;
+				}
+				for(int i=0;i<Collections.Length;i++)
+				{
+					var group=current.ChipCollections[i];
+					var saved=Collections[i];
+					if(group.Name!=saved.name || group.IsToggledOpen!=saved.open ||
+					   !group.Chips.SequenceEqual(saved.chips)) return false;
+				}
+				return true;
+			}
+		}
+
+		PendingDeletion deletion;
+		internal bool DeletingChip => deletion!=null;
+#if SIM_TEST || UNITY_EDITOR
+		internal Action DeletionBarrier;
+		internal long DeletionWorkerTicks,DeletionWorkerBytes,DeletionJsonBytes;
+#endif
+
+		// Keep the synchronous API for callers that need the result immediately.
 		public void DeleteChip(string chipToDeleteName)
 		{
-			Synchronize();
-			// Direct instances have editor commands. Indirect instances must
-			// be relinked after their parent definitions have been saved.
-			bool simReloadRequired = ChipContainsSubchipIndirectly(ViewedChip, chipToDeleteName);
+			BeginChipDeletion(chipToDeleteName);
+			FinishChipDeletion(true);
+		}
 
-			if (ChipContainsSubChipDirectly(ViewedChip, chipToDeleteName))
+		internal void BeginChipDeletion(string name,string directory=null)
+		{
+			if(deletion!=null) throw new InvalidOperationException("Chip deletion already in progress");
+			var child=chipLibrary.GetChipDescription(name);
+			if(chipLibrary.IsBuiltinChip(name)) throw new InvalidOperationException("Cannot delete a built-in chip");
+			name=child.Name;
+			directory??=SavePaths.GetProjectPath(description.ProjectName);
+			var parents=chipLibrary.GetDirectParentChips(name);
+			var job=new PendingDeletion { Name=name, Owner=ViewedChip, OwnerVersion=ViewedChip.EditVersion,
+				LibraryVersion=chipLibrary.Version, Before=description, Starred=description.StarredList.ToArray(),
+				Collections=description.ChipCollections.Select(c=>(c.Name,c.IsToggledOpen,c.Chips.ToArray())).ToArray() };
+			// Saved definitions are replaced on save. The worker never visits
+			// live indices, editor instances, Unity APIs or simulation state.
+			var settings=description;
+			var names=chipLibrary.GetAllCustomChipNames();
+			settings.LastSaveTime=DateTime.Now;
+			settings.DLSVersion_LastSaved=Main.DLSVersion.ToString();
+			settings.DLSVersion_EarliestCompatible=Main.DLSVersion_EarliestCompatible.ToString();
+			Saver.ChipDeletion Prepare()
 			{
-				// if deleted chip is a subchip of the current chip, clear undo history as it may now be invalid
-				// (Todo: maybe handle more gracefully...)
-				ViewedChip.UndoController.Clear();
+#if SIM_TEST || UNITY_EDITOR
+				DeletionBarrier?.Invoke();
+				long start=Stopwatch.GetTimestamp(),baseline=GC.GetAllocatedBytesForCurrentThread();
+#endif
+				settings.AllCustomChipNames=names.Where(n=>!ChipDescription.NameMatch(n,name)).ToArray();
+				settings.StarredList=job.Starred.Where(x=>x.IsCollection || !ChipDescription.NameMatch(x.Name,name)).ToList();
+				settings.ChipCollections=job.Collections.Select(c=>new ChipCollection(c.name,
+					c.chips.Where(n=>!ChipDescription.NameMatch(n,name)).ToArray()){IsToggledOpen=c.open}).ToList();
+				var result=new Saver.ChipDeletion(directory,name,parents,settings);
+#if SIM_TEST || UNITY_EDITOR
+				DeletionWorkerTicks=Stopwatch.GetTimestamp()-start;
+				DeletionWorkerBytes=GC.GetAllocatedBytesForCurrentThread()-baseline;
+				DeletionJsonBytes=result.JsonBytes;
+#endif
+				return result;
 			}
+			job.Preparation=BackgroundEdits ? Task.Run(Prepare) : Task.FromResult(Prepare());
+			deletion=job;
+		}
 
-
-			UpdateAndSaveAffectedChips(chipLibrary.GetChipDescription(chipToDeleteName), null, true);
-
-			// Delete chip save file, remove from library, and update project description
-			Saver.DeleteChip(chipToDeleteName, description.ProjectName);
-			chipLibrary.RemoveChip(chipToDeleteName);
-			SetStarred(chipToDeleteName, false, false, false); // ensure removed from starred list
-			EnsureChipRemovedFromCollections(chipToDeleteName);
-			UpdateAndSaveProjectDescription();
-
+		internal bool FinishChipDeletion(bool wait=false)
+		{
+			var job=deletion;
+			if(job==null) return true;
+			if(!wait && !job.Preparation.IsCompleted) return false;
+			deletion=null;
+			using var staged=job.Preparation.GetAwaiter().GetResult();
+			Synchronize();
+			if(ActiveProject!=this || chipLibrary.Version!=job.LibraryVersion || job.Owner!=ViewedChip ||
+			   ViewedChip.EditVersion!=job.OwnerVersion || !job.Matches(description))
+				throw new InvalidOperationException("Project changed during chip deletion");
+			string chipToDeleteName=job.Name;
+			var dependencies=AffectedPlacements(ViewedChip,chipToDeleteName);
+			staged.Commit();
+			if(ViewedChip.ContainsPlacement(chipToDeleteName)) ViewedChip.UndoController.Clear();
+			chipLibrary.PublishDeletion(chipToDeleteName,staged.Parents);
+			description=staged.Settings;
 
 			// If has deleted the chip that's currently being edited, then open a blank chip
 			if (ChipDescription.NameMatch(ViewedChip.ChipName, chipToDeleteName))
@@ -495,15 +583,15 @@ namespace DLS.Game
 			{
 				// Remove any instances of the deleted chip from the active chip
 				ViewedChip.DeleteSubchipsByName(chipToDeleteName);
-				if (simReloadRequired && !IsOpening)
-				{
-					ViewedChip.RebuildSimulation();
-				}
+				if (dependencies.Length!=0 && !IsOpening) RefreshDependencies(ViewedChip,dependencies);
+				foreach(var parent in staged.Parents)
+					if(parent.NameMatch(ViewedChip.ChipName)) ViewedChip.NotifySaved(parent);
 			}
+			return true;
 		}
 
 		// Test if chip's subchips (or any of their subchips, etc...) contain the target subchip
-		bool ChipContainsSubchipIndirectly(DevChipInstance devChip, string targetSubchip)
+		internal SubChipDescription[] AffectedPlacements(DevChipInstance devChip, string targetSubchip)
 		{
 			var ancestors = new HashSet<string>(ChipDescription.NameComparer);
 			var pending = new Queue<string>();
@@ -511,21 +599,28 @@ namespace DLS.Game
 			while (pending.Count != 0)
 				foreach (var parent in chipLibrary.GetDirectParentChips(pending.Dequeue()))
 					if (ancestors.Add(parent.Name)) pending.Enqueue(parent.Name);
-			return devChip.GetSubchips().Any(child => ancestors.Contains(child.Description.Name));
+			// Capture the editor order before invalidation removes the reverse links.
+			// Only a replacement of a folded instance needs its initial data.
+			return devChip.PlacementsOf(ancestors)
+				.Select(child=>new SubChipDescription { ID=child.ID, Name=child.Description.Name,
+					InternalData=(uint[])child.InternalData?.Clone() }).ToArray();
 		}
 
-		bool ChipContainsSubChipDirectly(DevChipInstance chip, string targetName)
+		internal void RefreshDependencies(DevChipInstance owner,SubChipDescription[] affected)
 		{
-			foreach (IMoveable element in chip.Elements)
+			if(affected.Length==0) return;
+			Synchronize();
+			if(BackgroundEdits && simThreadActive && owner==editModeChip &&
+			   Simulator.IsPrepared(owner.SimChip) && Simulator.Plan?.CanRefreshDependencies==true)
 			{
-				if (element is SubChipInstance s && ChipDescription.NameMatch(s.Description.Name, targetName))
-				{
-					return true;
-				}
+				Simulator.RefreshDependencies(owner.SimChip,chipLibrary,affected);
+				owner.EditVersion++;
+				publicationRequested=true;
+				return;
 			}
-
-			return false;
+			owner.RebuildSimulation();
 		}
+
 
 		// A port belongs to one definition, direction and ID. Pin IDs alone
 		// are not unique across the chips on a board.
@@ -543,40 +638,18 @@ namespace DLS.Game
 			return changed;
 		}
 
-		// Must be called prior to library being updated with the change
-		// If deleting, new description can be left null
-		void UpdateAndSaveAffectedChips(ChipDescription root_desc, ChipDescription root_descNew, bool willDelete)
+		// Rename and port changes need the old interface during wire validation.
+		void UpdateAndSaveAffectedChips(ChipDescription root_desc, ChipDescription root_descNew)
 		{
-			// There a few ways in which chips other than the one currently being edited can be affected, and require resaving:
-			// -- A chip is deleted from the library -> all chips that contain the deleted chip must be resaved with that chip and its connections removed
-			// -- A chip is renamed -> all chips containing the renamed chip must be resaved with the new name applied
-			// -- A chip is saved after removing an input/output pin -> all chips contained the edited chip must be resaved with affected connections removed
+			bool willRename=!root_desc.NameMatch(root_descNew.Name);
+			var changed=ChangedPorts(root_desc,root_descNew);
+			if (!willRename && changed.Count==0) return;
 
-
-			ChipDescription[] affectedChips = chipLibrary.GetDirectParentChips(root_desc.Name);
-			bool willRename = !willDelete && !ChipDescription.NameMatch(root_desc.Name, root_descNew.Name);
-
-			var changed = willDelete ? null : ChangedPorts(root_desc,root_descNew);
-			if (!willDelete && !willRename && changed.Count==0) return;
-
-			foreach (ChipDescription desc in affectedChips)
+			foreach (var desc in chipLibrary.GetDirectParentChips(root_desc.Name))
 			{
-				bool anyChanges = willDelete | willRename;
-
-
-				(DevChipInstance devChip, bool anyElementFailedToLoad) = DevChipInstance.LoadFromDescriptionTest(desc, chipLibrary);
-
-				anyChanges |= anyElementFailedToLoad;
-
-				if (willDelete)
-				{
-					devChip.DeleteSubchipsByName(root_desc.Name);
-				}
-				else
-				{
-					var ids=new HashSet<int>(chipLibrary.GetChildIds(desc,root_desc.Name));
-					anyChanges |= devChip.RemoveIncompatibleWires(ids,changed,root_descNew);
-				}
+				var (devChip,failed)=DevChipInstance.LoadFromDescriptionTest(desc,chipLibrary);
+				var ids=new HashSet<int>(chipLibrary.GetChildIds(desc,root_desc.Name));
+				bool anyChanges=devChip.RemoveIncompatibleWires(ids,changed,root_descNew) || failed || willRename;
 
 				if (anyChanges)
 				{
@@ -628,6 +701,11 @@ namespace DLS.Game
 		{
 			using (EnterFrame())
 			{
+				if(DeletingChip)
+				{
+					try { FinishChipDeletion(true); }
+					catch(Exception e) { Debug.LogException(e); }
+				}
 				simThreadActive = false;
 				opening = null;
 				preparedLibrary = null;
@@ -655,31 +733,68 @@ namespace DLS.Game
 				return true;
 			}
 			var owner=editModeChip;
-			long version=owner.EditVersion;
+			long version=owner.EditVersion, inputs=inputChanges.Revision;
 			int count=Simulator.PendingEditCount;
 			publicationRequested=true;
 			runningBatch=true;
+			// InputChanges is sampled once per completed UI frame. The tick
+			// will latch the newest undelivered levels after this publication.
+#if SIM_TEST || UNITY_EDITOR
+			long started=0,baseline=GC.GetAllocatedBytesForCurrentThread();
+			EditCommitTicks=EditPreparationTicks=0;
+#endif
+			int NextPrefix()
+			{
+#if SIM_TEST || UNITY_EDITOR
+				EditPreparationTicks+=Stopwatch.GetTimestamp()-started;
+#endif
+				Monitor.Enter(Boundary);
+#if SIM_TEST || UNITY_EDITOR
+				started=Stopwatch.GetTimestamp();
+#endif
+				if(owner!=editModeChip) throw new InvalidOperationException("Edit owner changed during publication");
+				if(inputs!=inputChanges.Revision)
+				{
+#if SIM_TEST || UNITY_EDITOR
+					MergedInputFrames++;
+#endif
+					inputs=inputChanges.Revision;
+					inputPins=owner.GetInputPins();
+				}
+				if(version==owner.EditVersion && !Simulator.PendingEdits) return 0;
+				version=owner.EditVersion;
+				int pending=Simulator.PendingEditCount;
+				if(pending==0) return 0;
+#if SIM_TEST || UNITY_EDITOR
+				MergedEditBatches++;
+#endif
+				Monitor.Exit(Boundary);
+#if SIM_TEST || UNITY_EDITOR
+				EditBarrier?.Invoke();
+				started=Stopwatch.GetTimestamp();
+#endif
+				return pending;
+			}
 			Monitor.Exit(Boundary);
 			try
 			{
 #if SIM_TEST || UNITY_EDITOR
 				EditBarrier?.Invoke();
+				started=Stopwatch.GetTimestamp();
 #endif
-				Simulator.ApplyModifications(count);
+				Simulator.ApplyModifications(count,NextPrefix);
+#if SIM_TEST || UNITY_EDITOR
+				EditCommitTicks=Stopwatch.GetTimestamp()-started;
+				EditWorkerBytes=GC.GetAllocatedBytesForCurrentThread()-baseline;
+#endif
 			}
 			finally
 			{
-				Monitor.Enter(Boundary);
+				if(!Monitor.IsEntered(Boundary)) Monitor.Enter(Boundary);
 				runningBatch=false;
 				Monitor.PulseAll(Boundary);
 			}
-			if (!simThreadActive) return false;
-			if (owner==editModeChip && version==owner.EditVersion && !Simulator.PendingEdits) return true;
-#if SIM_TEST || UNITY_EDITOR
-			MergedEditBatches++;
-#endif
-			// Finish the newer delta before publishing or advancing time.
-			return false;
+			return simThreadActive;
 		}
 
 		void SimThread()
@@ -867,21 +982,6 @@ namespace DLS.Game
 					if (ChipDescription.NameMatch(collection.Chips[i], chipNameOld))
 					{
 						collection.Chips[i] = chipNameNew;
-						return;
-					}
-				}
-			}
-		}
-
-		void EnsureChipRemovedFromCollections(string chipNameToRemove)
-		{
-			foreach (ChipCollection collection in description.ChipCollections)
-			{
-				for (int i = 0; i < collection.Chips.Count; i++)
-				{
-					if (ChipDescription.NameMatch(collection.Chips[i], chipNameToRemove))
-					{
-						collection.Chips.RemoveAt(i);
 						return;
 					}
 				}

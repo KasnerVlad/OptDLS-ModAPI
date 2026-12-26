@@ -89,10 +89,10 @@ namespace DLS.Simulation
             }
             // Never alias a delayed write, a resolver, a feedback edge or a
             // boundary whose delivery may be later than the producer's write.
-            if(order!=null || !Simulator.ShareSignals) return;
             bool editable=LocalEnabled && code.Length>1 && code[0].Boundary;
             var graph=editable || template!=null ? new EditableGraph.Image(edges,component,Components,checkpoint) : null;
             if(editable) Graph=new EditableGraph(graph);
+            if(order!=null || !Simulator.ShareSignals) return;
             var locations=template==null ? null : new List<(int,int,int)>();
             foreach(var op in code)
             {

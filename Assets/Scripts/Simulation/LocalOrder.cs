@@ -153,6 +153,7 @@ namespace DLS.Simulation
                         for(int rank=start;rank<plan.position;rank++)
                         {
                             var op=plan.code[rank]=plan.spare[rank];
+                            plan.spare[rank]=null;
                             plan.SetRank(op,rank);
                         }
                         first=-1;

@@ -67,9 +67,28 @@ namespace DLS.Simulation
         readonly Slot[] slots;
         readonly uint[] memory;
         readonly Edge[] edges;
-        readonly ulong mandatory;
+        ulong mandatory,live;
+        SimChip[] addedNodes=Array.Empty<SimChip>();
+        SimPin[] addedPins=Array.Empty<SimPin>();
+        int[] addedPositions=Array.Empty<int>();
+        int appended;
+        Dictionary<SimPin,(int index,int rank)> addedAddresses;
+        Stack<int>[] vacant;
+#if SIM_TEST || UNITY_EDITOR
+        internal int AppendedRanks => appended;
+        internal int EditedSections;
+#endif
         readonly bool snapshot;
         readonly MixedKernel kernel;
+        readonly Dictionary<SimPin,(int index,int rank)> addresses;
+        // Positive positions refer to the initial route array (one based),
+        // negative positions to the overflow list. Only one driver per input.
+        readonly int[] positions;
+        int free,used;
+#if SIM_TEST || UNITY_EDITOR
+        internal int EditedWires;
+        internal int AddedSlots => used;
+#endif
         internal int Calls,Callbacks;
         internal bool BurstExecuted=>kernel.BurstExecuted;
 
@@ -109,6 +128,7 @@ namespace DLS.Simulation
             Emit(root);
             nodes=sequence.Select(o=>o.chip).ToArray();
             gates=new Gate[nodes.Length];
+            live=nodes.Length>=64 ? ~1UL : (1UL<<nodes.Length)-2;
             var map=new Dictionary<SimPin,(int index,int rank)>();
             var list=new List<SimPin>();
             int words=0;
@@ -126,7 +146,7 @@ namespace DLS.Simulation
                 g.Input=list.Count;
                 foreach(var p in chip.InputPins) { map.Add(p,(list.Count,rank)); list.Add(p); }
                 g.Output=list.Count;
-                foreach(var p in chip.OutputPins) { map.Add(p,(list.Count,0)); list.Add(p); }
+                foreach(var p in chip.OutputPins) { map.Add(p,(list.Count,!snapshot && chip.IsBuiltin ? i : 0)); list.Add(p); }
                 g.Memory=words;
                 words+=g.Op==Kind.Ram?257:g.Op==Kind.Pulse?3:0;
             }
@@ -165,19 +185,164 @@ namespace DLS.Simulation
             if(snapshot) routes.AddRange(conflicts.OrderBy(e=>e.To));
             edges=routes.ToArray();
             kernel=new MixedKernel(gates,edges,slots,memory);
+            if(!snapshot && !edges.Any(e=>e.Conflict))
+            {
+                addresses=map;
+                positions=new int[pins.Length];
+                for(int i=0;i<edges.Length;i++) positions[edges[i].To]=i+1;
+            }
         }
 
-        void ReadSlot(int i)
+        ref Gate Operation(int rank)
         {
-            var p=pins[i];
-            slots[i]=new Slot { Id=p.ID, Owner=p.parentChip.ID, Value=p.State,
+            if(rank<gates.Length) return ref gates[rank];
+            return ref kernel.Tail[rank-gates.Length];
+        }
+
+        ref int Position(int index)
+        {
+            if(index<positions.Length) return ref positions[index];
+            return ref addedPositions[index-positions.Length];
+        }
+
+        bool Locate(SimPin pin,out (int index,int rank) address) =>
+            addresses.TryGetValue(pin,out address) ||
+            addedAddresses!=null && addedAddresses.TryGetValue(pin,out address);
+
+        // A disconnected independent leaf can keep its own mixed execution
+        // rank even when the interpreter moves another leaf into the gap.
+        // Recycle only matching opcodes so pin spans and timer storage agree.
+        internal bool TrySection(SimChip child,bool adding)
+        {
+            if(addresses==null || !Eligible(child)) return false;
+            var kind=Opcode(child);
+            if(kind is not (Kind.Nand or Kind.Tri or Kind.Clock or Kind.Pulse)) return false;
+            int rank;
+            bool timed=kind is Kind.Clock or Kind.Pulse;
+            var holes=vacant?[(int)kind];
+            if(!adding)
+            {
+                if(!Locate(child.OutputPins[0],out var output)) return false;
+                rank=output.rank;
+                ref var old=ref Operation(rank);
+                if(old.Op!=kind || old.Start!=old.End || old.Extra!=0) return false;
+                foreach(var pin in child.InputPins)
+                    if(!Locate(pin,out var input) || Position(input.index)!=0) return false;
+                vacant??=new Stack<int>[(int)Kind.Vacant];
+                (vacant[(int)kind]??=new Stack<int>()).Push(rank);
+            }
+            else if(holes!=null && holes.Count>0) rank=holes.Pop();
+            else
+            {
+                rank=kernel.Append(timed);
+                if(addedNodes.Length!=kernel.Tail.Length)
+                {
+                    Array.Resize(ref addedNodes,kernel.Tail.Length);
+                    Array.Resize(ref addedPins,kernel.TailSlots.Length);
+                    Array.Resize(ref addedPositions,kernel.TailSlots.Length);
+                }
+                int offset=3*appended++;
+                kernel.Tail[rank-nodes.Length]=new Gate { Input=pins.Length+offset, Memory=offset };
+            }
+
+            bool original=rank<nodes.Length;
+            var index=original ? addresses : (addedAddresses??=new Dictionary<SimPin,(int,int)>());
+            var storage=original ? pins : addedPins;
+            ref var gate=ref Operation(rank);
+            int first=gate.Input;
+            gate=new Gate { Op=adding ? kind : Kind.Vacant, Input=first, Output=first+child.InputPins.Length,
+                Memory=gate.Memory, Mandatory=(byte)(timed ? 1 : 0) };
+            if(original) nodes[rank]=adding ? child : null;
+            else addedNodes[rank-nodes.Length]=adding ? child : null;
+            for(int i=first;i<=gate.Output;i++)
+            {
+                var pin=i==gate.Output ? child.OutputPins[0] : child.InputPins[i-first];
+                if(adding) index.Add(pin,(i,rank));
+                else index.Remove(pin);
+                storage[original ? i : i-pins.Length]=adding ? pin : null;
+            }
+            if(rank<64)
+            {
+                ulong bit=1UL<<rank;
+                if(adding) live|=bit; else live&=~bit;
+                if(adding && timed) mandatory|=bit; else mandatory&=~bit;
+            }
+#if SIM_TEST || UNITY_EDITOR
+            EditedSections++;
+#endif
+            return true;
+        }
+
+        // A verified single-driver topological edit leaves every gate and
+        // slot intact. The mixed kernel can use a different topological order
+        // from the interpreter, so independently check the two endpoint ranks.
+        internal bool TryWire(SimPin source,SimPin target,bool adding)
+        {
+            if(addresses==null || !Locate(source,out var from) ||
+               !Locate(target,out var to) ||
+               to.rank!=0 && from.rank>=to.rank || (from.rank<nodes.Length ? nodes[from.rank] : addedNodes[from.rank-nodes.Length])!=source.parentChip) return false;
+            ref var gate=ref Operation(from.rank);
+            ref int position=ref Position(to.index);
+            if(adding)
+            {
+                if(position!=0 || target.numInputConnections!=1) return false;
+                int slot=free;
+                if(slot==0)
+                {
+                    slot=checked(++used);
+                    if(slot>=kernel.Added.Length)
+                        Array.Resize(ref kernel.Added,checked(Math.Max(8,kernel.Added.Length*2)));
+                }
+                else free=kernel.Added[slot].Next;
+                kernel.Added[slot]=new AddedEdge {
+                    Link=new Edge { From=from.index,To=to.index,Rank=to.rank },Next=gate.Extra };
+                if(gate.Extra!=0) kernel.Added[gate.Extra].Previous=slot;
+                gate.Extra=slot;
+                position=-slot;
+            }
+            else
+            {
+                if(position==0 || target.numInputConnections!=0) return false;
+                if(position>0)
+                {
+                    int index=position-1;
+                    if(index<gate.Start || index>=gate.End || edges[index].From!=from.index) return false;
+                    int last=--gate.End;
+                    if(index!=last)
+                    {
+                        edges[index]=edges[last];
+                        positions[edges[index].To]=index+1;
+                    }
+                }
+                else
+                {
+                    int slot=-position;
+                    ref var edge=ref kernel.Added[slot];
+                    if(edge.Link.From!=from.index) return false;
+                    if(edge.Previous!=0) kernel.Added[edge.Previous].Next=edge.Next;
+                    else gate.Extra=edge.Next;
+                    if(edge.Next!=0) kernel.Added[edge.Next].Previous=edge.Previous;
+                    edge.Next=free;
+                    free=slot;
+                }
+                position=0;
+            }
+#if SIM_TEST || UNITY_EDITOR
+            EditedWires++;
+#endif
+            return true;
+        }
+
+        static void ReadSlot(SimPin p,ref Slot slot)
+        {
+            if(p==null) return;
+            slot=new Slot { Id=p.ID, Owner=p.parentChip.ID, Value=p.State,
                 Author=p.latestSourceID, Parent=p.latestSourceParentChipID,
                 Received=p.numInputsReceivedThisFrame, Stamp=p.lastUpdatedFrameIndex };
         }
-        void PublishSlot(int i)
+        static void PublishSlot(SimPin p,ref Slot s)
         {
-            var p=pins[i];
-            ref var s=ref slots[i];
+            if(p==null) return;
             p.State=s.Value;
             p.latestSourceID=s.Author;
             p.latestSourceParentChipID=s.Parent;
@@ -187,7 +352,7 @@ namespace DLS.Simulation
 
         internal Cursor Run(int limit,ref int stop,long started)
         {
-            for(int i=0;i<slots.Length;i++) ReadSlot(i);
+            for(int i=0;i<slots.Length;i++) ReadSlot(pins[i],ref slots[i]);
             for(int i=1;i<nodes.Length;i++)
             {
                 ref var g=ref gates[i];
@@ -196,10 +361,18 @@ namespace DLS.Simulation
                 Array.Copy(nodes[i].InternalState,0,memory,g.Memory,g.Op==Kind.Ram?257:3);
                 g.Due=nodes[i].PulseDue;
             }
+            for(int i=0;i<3*appended;i++) ReadSlot(addedPins[i],ref kernel.TailSlots[i]);
+            for(int i=0;i<appended;i++)
+            {
+                ref var gate=ref kernel.Tail[i];
+                if(gate.Op!=Kind.Pulse) continue;
+                Array.Copy(addedNodes[i].InternalState,0,kernel.TailMemory,gate.Memory,3);
+                gate.Due=addedNodes[i].PulseDue;
+            }
             var rng=Simulator.rng;
-            var state=new Cursor { Count=nodes.Length,Routes=edges.Length,Limit=limit,
+            var state=new Cursor { Count=nodes.Length+appended,Routes=edges.Length,Limit=limit,
                 Tick=Simulator.simulationFrame,Period=Simulator.stepsPerClockTransition,Keys=SimKeyboardHelper.Keys,
-                Always=mandatory,Next=nodes.Length>64?0:(ulong.MaxValue>>(64-nodes.Length))&~1UL,
+                Always=mandatory,Next=nodes.Length+appended>64 ? 0 : live,
                 I=rng.i,J=rng.j,Snapshot=snapshot?1:0 };
             long draws=rng.draws;
             do
@@ -217,15 +390,15 @@ namespace DLS.Simulation
                 int rank=state.Callback;
                 var node=nodes[rank];
                 var gate=gates[rank];
-                for(int j=gate.Input;j<gate.Output;j++) PublishSlot(j);
+                for(int j=gate.Input;j<gate.Output;j++) PublishSlot(pins[j],ref slots[j]);
                 Callbacks++;
                 Simulator.InvokeExtension(node.Template.Extension,node,state.Tick);
-                for(int j=0;j<node.OutputPins.Length;j++) ReadSlot(gate.Output+j);
+                for(int j=0;j<node.OutputPins.Length;j++) ReadSlot(pins[gate.Output+j],ref slots[gate.Output+j]);
                 // Resume even after a slow callback. Commit the whole current
                 // tick (including later callbacks) before yielding to the UI.
                 if(Simulator.BatchTimeExpired(started)) state.Limit=state.Done+1;
             } while(true);
-            for(int i=0;i<slots.Length;i++) PublishSlot(i);
+            for(int i=0;i<slots.Length;i++) PublishSlot(pins[i],ref slots[i]);
             for(int i=1;i<nodes.Length;i++)
             {
                 ref var g=ref gates[i];
@@ -233,6 +406,14 @@ namespace DLS.Simulation
                 Array.Copy(memory,g.Memory,nodes[i].InternalState,0,g.Op==Kind.Ram?257:3);
                 if(g.Op==Kind.Pulse) nodes[i].PulseDue=g.Due;
                 else nodes[i].LastReadAddress=g.LastRead;
+            }
+            for(int i=0;i<3*appended;i++) PublishSlot(addedPins[i],ref kernel.TailSlots[i]);
+            for(int i=0;i<appended;i++)
+            {
+                ref var gate=ref kernel.Tail[i];
+                if(gate.Op!=Kind.Pulse) continue;
+                Array.Copy(kernel.TailMemory,gate.Memory,addedNodes[i].InternalState,0,3);
+                addedNodes[i].PulseDue=gate.Due;
             }
             return state;
         }

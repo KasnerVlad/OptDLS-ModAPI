@@ -85,6 +85,9 @@ crashlytics-build.properties
 /Tests/**/pairs.bin
 /Tests/**/scratch/
 /Tests/**/cache/
+/Tests/V145-Acceptance/*/deletion-*/
+/Tests/V145-Acceptance/*/dependency-SimpleDLS-*/
+/Tests/V145-Acceptance/*/dependency-Snapshot-*/
 /Tests/**/__pycache__/
 !/Tests/Examples/**/*
 /Benchmarks/**/*.csv

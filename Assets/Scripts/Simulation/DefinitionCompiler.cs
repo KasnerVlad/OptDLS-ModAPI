@@ -11,6 +11,7 @@ namespace DLS.Simulation
     // Immutable per-definition link data. Slot numbers are local to the definition.
     internal sealed class Definition
     {
+        internal readonly long Generation=EditGeneration.Next();
         internal string Hash;
         internal int Depth=1;
         internal int[] OutputDrivers;
@@ -30,9 +31,16 @@ namespace DLS.Simulation
         internal int[] OutputDelays;
         internal ArtifactCache Storage;
         internal string SourceHash;
+        // Equal source hashes identify the same local placement/wire layout.
+        // A parent's graph hash can still change through a child definition.
+        internal List<int>[] DependencyGroups;
         internal int History;
         internal ChipDescription Source;
         internal Definition[] Children;
+        // Source is an editor object. Keep the original layout even when a
+        // save mutates its arrays before the old plan has been retired.
+        internal int BoundaryPins;
+        internal (int id,uint[] state)[] Placements;
         List<uint[]> images;
         internal uint[] Rom(uint[] data)
         {
@@ -329,6 +337,8 @@ namespace DLS.Simulation
             cache = new ArtifactCache(directory);
         }
 
+        internal Definition CompileDependency(string name) => Compile(library.GetChipDescription(name));
+
         internal void Invalidate(string changed)
         {
             var visited=new HashSet<string>(ChipDescription.NameComparer);
@@ -370,6 +380,7 @@ namespace DLS.Simulation
                 }
                 else
                 {
+                    def.SourceHash=source;
                     def.Depth=1+def.Children.Select(c=>c.Depth).DefaultIfEmpty().Max();
                     bool saved = persist && library.TryGetChipDescription(d.Name ?? "",out var original) && original==d;
                     var image=UseImages && saved && library.CacheDirectory!=null ? new ProgramImage(library.CacheDirectory,def) : null;
@@ -397,7 +408,6 @@ namespace DLS.Simulation
                     {
                         checkpoint?.Invoke();
                         def.Storage=cache;
-                        def.SourceHash=source;
                         if(!loaded)
                         {
                             if(image==null) cache.Link(def,source);
@@ -431,6 +441,9 @@ namespace DLS.Simulation
         {
             var d=def.Source;
             int n=def.Children.Length;
+            def.BoundaryPins=d.InputPins.Length+d.OutputPins.Length;
+            def.Placements=d.SubChips.Select(s=>(s.ID,(uint[])s.InternalData?.Clone())).ToArray();
+            var groups=new Dictionary<Definition,List<int>>();
             var nodes=new Dictionary<int,int>();
             var ports=new Dictionary<(int,int), (int width,bool source,int slot)>();
             var layout=new List<int[]>();
@@ -447,10 +460,14 @@ namespace DLS.Simulation
             {
                 int id=d.SubChips[i].ID;
                 nodes.Add(id,i);
-                var child=def.Children[i].Source;
+                var type=def.Children[i];
+                if(!groups.TryGetValue(type,out var group)) groups.Add(type,group=new List<int>());
+                group.Add(i);
+                var child=type.Source;
                 foreach (var p in child.InputPins) Add(id,i,p,false);
                 foreach (var p in child.OutputPins) Add(id,i,p,true);
             }
+            def.DependencyGroups=groups.Values.ToArray();
             def.Ports=layout.ToArray();
             def.Routes=new int[d.Wires.Length][];
             int route=0;
@@ -594,8 +611,8 @@ namespace DLS.Simulation
                 if(old?.Template!=null && old.Template.Hash==def.Children[i].Hash)
                 {
                     old.numConnectedInputs=old.numInputsReady=0;
-                    foreach(var pin in old.InputPins) pin.numInputConnections=0;
-                    foreach(var pin in old.OutputPins) pin.ConnectedTargetPins=Array.Empty<SimPin>();
+                    foreach(var pin in old.InputPins) { pin.numInputConnections=0; pin.Sources=null; }
+                    foreach(var pin in old.OutputPins) { pin.ConnectedTargetPins=Array.Empty<SimPin>(); pin.EdgeGenerations=null; }
                     children[i]=old;
                 }
                 else
@@ -627,6 +644,7 @@ namespace DLS.Simulation
                 {
                     var sub=def.Source.SubChips[i];
                     children[i]=Instantiate(def.Children[i],sub.ID,sub.InternalData);
+                    children[i].Parent=c;
                     children[i].CreationIndex=i;
                 }
                 c.SubChips=children;
@@ -759,11 +777,13 @@ namespace DLS.Simulation
                 var from=ResolvePin(c,children,links[pos],links[pos+1]);
                 int count=links[pos+2];
                 pos+=3;
+                from.EdgeGenerations=null;
                 var targets=from.ConnectedTargetPins=new SimPin[count];
                 for(int i=0;i<count;i++)
                 {
                     var to=targets[i]=ResolvePin(c,children,links[pos],links[pos+1]);
                     pos+=2;
+                    to.AddSource(from);
                     if(++to.numInputConnections==1 && to.isInput) to.parentChip.numConnectedInputs++;
                 }
             }

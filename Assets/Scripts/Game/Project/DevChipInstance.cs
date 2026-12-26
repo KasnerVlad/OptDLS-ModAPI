@@ -196,25 +196,25 @@ namespace DLS.Game
 			return !AllParentChipNames.Contains(subchipName);
 		}
 
+		// The library index stops at the saved parents. Keep the editable,
+		// possibly unsaved root indexed too. Placement order is significant
+		// when several replacements initialize state in a single transaction.
+		readonly Dictionary<string,Dictionary<SubChipInstance,long>> placements=new(ChipDescription.NameComparer);
+		long nextPlacement;
+		internal IEnumerable<SubChipInstance> PlacementsOf(IEnumerable<string> names)
+		{
+			var selected=new List<KeyValuePair<SubChipInstance,long>>();
+			foreach(string name in names)
+				if(placements.TryGetValue(name,out var group)) selected.AddRange(group);
+			selected.Sort((a,b)=>a.Value.CompareTo(b.Value));
+			return selected.Select(pair=>pair.Key);
+		}
+
+		internal bool ContainsPlacement(string name) => placements.ContainsKey(name);
+
 		public void DeleteSubchipsByName(string removeName)
 		{
-			List<SubChipInstance> subchipsToDelete = new();
-
-			foreach (IMoveable element in Elements)
-			{
-				if (element is SubChipInstance subchip)
-				{
-					if (subchip.Description.NameMatch(removeName))
-					{
-						subchipsToDelete.Add(subchip);
-					}
-				}
-			}
-
-			foreach (SubChipInstance subchip in subchipsToDelete)
-			{
-				DeleteSubChip(subchip);
-			}
+			foreach(var child in PlacementsOf(new[]{removeName})) DeleteSubChip(child);
 		}
 
 		public void NotifySaved(ChipDescription savedDescription)
@@ -256,6 +256,13 @@ namespace DLS.Game
 
 		void AddElement(IMoveable element)
 		{
+			if(element is SubChipInstance chip)
+			{
+				var name=chip.Description.Name??string.Empty;
+				if(!placements.TryGetValue(name,out var group))
+					placements.Add(name,group=new Dictionary<SubChipInstance,long>());
+				group.Add(chip,nextPlacement++);
+			}
 			Elements.Add(element);
 			elementsModifiedSinceLastArrayUpdate = true;
 		}
@@ -264,6 +271,13 @@ namespace DLS.Game
 		{
 			elementsModifiedSinceLastArrayUpdate = true;
 			bool success = Elements.Remove(element);
+			if(success && element is SubChipInstance chip)
+			{
+				var name=chip.Description.Name??string.Empty;
+				var group=placements[name];
+				group.Remove(chip);
+				if(group.Count==0) placements.Remove(name);
+			}
 			Debug.Assert(success, "Trying to delete element that was already deleted?");
 		}
 

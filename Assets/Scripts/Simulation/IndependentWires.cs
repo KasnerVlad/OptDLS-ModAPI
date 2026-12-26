@@ -24,6 +24,12 @@ namespace DLS.Simulation
 #endif
         WireOrder wireOrder;
         bool canCheckWires, wirePending;
+        List<SimChip> rotatingScopes,branchScopes;
+        HashSet<SimPin> nestedTargets;
+        ReadyChildren nestedReady;
+#if SIM_TEST || UNITY_EDITOR
+        internal long NestedChecks,NestedPermutations;
+#endif
         ConnectedPorts inputPorts,outputPorts;
         SimPin[] fixedPeers;
         bool fixedPeersValid;
@@ -111,6 +117,8 @@ namespace DLS.Simulation
             inputPorts=outputPorts=null;
             fixedPeers=null;
             fixedPeersValid=false;
+            rotatingScopes=branchScopes=null;
+            nestedTargets=null;
             canCheckWires=ordered;
             wireOrder=WireOrder.Unknown;
             wirePending=false;
@@ -211,6 +219,98 @@ namespace DLS.Simulation
             return true;
         }
 
+        // Each custom boundary is a separate ready queue. For a forward,
+        // single-driver graph the stable physical order is valid in every
+        // scope. Peer inputs constrain the public order only in their parent.
+        bool VerifyNestedOrder()
+        {
+            canCheckWires=false;
+            if(order!=null || single!=null || recurrent.Length!=0 || !noCallbacks) return false;
+#if SIM_TEST || UNITY_EDITOR
+            NestedChecks++;
+#endif
+            var scopes=new List<SimChip>();
+            var branches=new HashSet<SimChip>();
+            var targets=new HashSet<SimPin>();
+            peerEdges=0;
+            for(int rank=0;rank<codeCount;rank++) code[rank].Degree=0;
+            foreach(var op in ActiveCode)
+            {
+                if(!op.Boundary && !IndependentCandidate(op)) return false;
+                if(op.Boundary && !op.ExitBoundary && op.Chip!=root)
+                {
+                    if(op.Chip.numInputsReady!=0) return false;
+                    if(op.Chip.SubChips.Length>1) scopes.Add(op.Chip);
+                }
+                foreach(var source in op.Write)
+                foreach(var target in source.ConnectedTargetPins)
+                {
+                    var scope=source.isInput ? op.Chip : op.Chip.Parent;
+                    if(target.numInputConnections!=1 || target.Consumer<=op.Rank ||
+                       scope!=(target.isInput ? target.parentChip.Parent : target.parentChip)) return false;
+                    if(!source.isInput && target.isInput)
+                    {
+                        if(!BranchWires) return false;
+                        code[target.Consumer].Degree++;
+                        if(scope==root) peerEdges++;
+                        else branches.Add(scope);
+                    }
+                    targets.Add(target);
+                }
+            }
+            scopes.RemoveAll(branches.Contains);
+            rotatingScopes=scopes;
+            branchScopes=new List<SimChip>(branches);
+            nestedTargets=targets;
+            wireOrder=peerEdges==0 ? WireOrder.Rotate : WireOrder.Branches;
+            return true;
+        }
+
+        void PermuteNested(SimChip[] children)
+        {
+            // Pending counts use global operation ranks. The ready mask
+            // itself is reset to the sibling list on each call.
+            if(wireOrder==WireOrder.Branches)
+            {
+                var index=GetReadyIndex(code.Length);
+                if(index.UseSparseOrder(children)) index.PermuteSparse(children);
+                else if(index.Permute(children,false)) wireOrder=WireOrder.Fixed;
+#if SIM_TEST || UNITY_EDITOR
+                NestedPermutations++;
+#endif
+            }
+            // Internal permutations must leave the root's sparse slot history intact.
+            if(branchScopes.Count!=0 && (nestedReady==null || nestedReady.Capacity<code.Length))
+            {
+                var replacement=new ReadyChildren(this,code.Length);
+                nestedReady?.Dispose();
+                nestedReady=replacement;
+            }
+            for(int i=branchScopes.Count-1;i>=0;i--)
+            {
+                if(nestedReady.Permute(branchScopes[i].SubChips,false))
+                {
+                    // A unique topological order is already in place. Root
+                    // edits cannot change these internal peer dependencies.
+                    int last=branchScopes.Count-1;
+                    branchScopes[i]=branchScopes[last];
+                    branchScopes.RemoveAt(last);
+                }
+#if SIM_TEST || UNITY_EDITOR
+                NestedPermutations++;
+#endif
+            }
+            foreach(var scope in rotatingScopes)
+            {
+                var list=scope.SubChips;
+                var first=list[0];
+                Array.Copy(list,1,list,0,list.Length-1);
+                list[^1]=first;
+            }
+            foreach(var target in nestedTargets) Stamp(target);
+            reindexChildren=true;
+        }
+
         // In a verified flat plan the only operation that can change rank
         // besides the exit is the last child filling a hole. Moving it earlier
         // is safe only if it has no predecessor among the other children.
@@ -218,7 +318,13 @@ namespace DLS.Simulation
         {
             if(!StableSections || !StableWires ||
                section!=null && (section.codeCount!=1 || !IndependentCandidate(section.code[0]))) return false;
-            if(wireOrder==WireOrder.Unknown && (!canCheckWires || !VerifyWireOrder())) return false;
+            if(wireOrder==WireOrder.Unknown)
+            {
+                if(!canCheckWires) return false;
+                if(codeCount==root.SubChips.Length+2 ? !VerifyWireOrder() : !VerifyNestedOrder()) return false;
+            }
+            if(rotatingScopes!=null)
+                return section!=null || at==root.Exit-1 && !code[at].Boundary && code[at].Chip.Parent==root;
             if(peerEdges!=0 && !BranchWires) return false;
             return section!=null || at==root.Exit-1 || code[root.Exit-1].Degree==0;
         }
@@ -258,7 +364,9 @@ namespace DLS.Simulation
             if(wireOrder==WireOrder.Unknown)
             {
                 // The wire has already changed. The first scan includes it.
-                if(!canCheckWires || !VerifyWireOrder(CollectFixedPeers && StampWires)) return;
+                if(!canCheckWires) return;
+                if(codeCount==root.SubChips.Length+2 ? !VerifyWireOrder(CollectFixedPeers && StampWires)
+                                                     : !VerifyNestedOrder()) return;
             }
             else if(peer)
             {
@@ -275,6 +383,14 @@ namespace DLS.Simulation
                 if(source.parentChip==root && source.ConnectedTargetPins.Length==(adding ? 1 : 0))
                     inputPorts?.Change(source,adding);
                 if(target.parentChip==root) outputPorts?.Change(target,adding);
+            }
+            if(rotatingScopes!=null)
+            {
+                if(adding) nestedTargets.Add(target);
+                else nestedTargets.Remove(target);
+                // A port gaining fanout may exceed the original forwarding
+                // scratch allocation. Use the ordinary exit operation for it.
+                if(producer.ExitBoundary) source.Through=false;
             }
             if(peer && adding)
             {
@@ -327,6 +443,12 @@ namespace DLS.Simulation
                 OrderCopies+=children.Length;
 #endif
                 reindexChildren=true;
+            }
+            if(rotatingScopes!=null)
+            {
+                PermuteNested(children);
+                mixedPending=Mixed==null;
+                return true;
             }
             if(wireOrder==WireOrder.Branches)
             {
@@ -395,7 +517,7 @@ namespace DLS.Simulation
                 for(int i=0;i<length;i++)
                     if(outputs[i].numInputConnections!=0) Stamp(outputs[i]);
             }
-            mixedPending=true;
+            mixedPending=Mixed==null;
             return true;
         }
 

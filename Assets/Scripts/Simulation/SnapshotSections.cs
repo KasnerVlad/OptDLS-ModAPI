@@ -14,14 +14,16 @@ namespace DLS.Simulation
         {
             internal readonly int Start;
             internal readonly List<Op[]> Pages=new();
-            internal uint[] Generations;
+            internal readonly Pages<uint> Generations=new();
             internal readonly Stack<int> Free=new();
-            internal readonly HashSet<int> Retired=new();
+            // Base ranks are never allocated again. Each rank is retired
+            // once, then only enumerated when the full queue is refreshed.
+            internal readonly List<int> Retired=new();
             internal readonly HashSet<Op> Keys=new(),Clocks=new(),Pulses=new(),Required=new();
             internal readonly HashSet<Region> Regions=new();
             internal Tree64 Routes,Stages,Later,Resolvers;
             internal Calendar Timers;
-            internal ResolverOp[] Heads;
+            internal readonly Pages<ResolverOp> Heads=new();
             internal int Used, Live;
             internal SnapshotTail(int start) => Start=start;
 
@@ -31,55 +33,46 @@ namespace DLS.Simulation
                 set { int i=rank-Start; Pages[i>>6][i&63]=value; }
             }
 
-            internal void Reserve(int count)
+            internal void Reserve(int count,bool append=false)
             {
-                int need=Used+Math.Max(0,count-Free.Count);
-                if(Routes!=null && Routes.Layout.Count>=need) return;
+                int need=Used+(append ? count : Math.Max(0,count-Free.Count));
+                if(Routes!=null && Routes.Layout.Count>=need && Stages.Layout.Count>=need &&
+                   Later.Layout.Count>=need && Resolvers.Layout.Count>=need) return;
                 int size=64;
                 while(size<need) size=checked(size*2);
                 var layout=new Tree64Layout(size);
-                Tree64 routes=null,stages=null,later=null,resolvers=null;
-                Calendar timers=null;
-                try
+                Heads.Reserve(size);
+                Generations.Reserve(size);
+                while(Pages.Count<size/64) Pages.Add(new Op[64]);
+                if(Routes==null)
                 {
-                    routes=new Tree64(layout);
-                    stages=new Tree64(layout);
-                    later=new Tree64(layout);
-                    resolvers=new Tree64(layout);
-                    timers=new Calendar(size);
-                    for(int i=0;i<Used;i++)
+                    try
                     {
-                        if(Routes.Contains(i)) routes.Mark(i);
-                        if(Stages.Contains(i)) stages.Mark(i);
-                        if(Later.Contains(i)) later.Mark(i);
-                        if(Resolvers.Contains(i)) resolvers.Mark(i);
-                        long due=Timers.Deadline(i);
-                        if(due>=0) timers.Schedule(i,due,Generations[i]);
+                        Routes=new Tree64(layout);
+                        Stages=new Tree64(layout);
+                        Later=new Tree64(layout);
+                        Resolvers=new Tree64(layout);
+                        Timers=new Calendar(size);
                     }
-                    Array.Resize(ref Generations,size);
-                    Array.Resize(ref Heads,size);
-                    while(Pages.Count<size/64)
+                    catch
                     {
-                        Pages.Add(new Op[64]);
+                        Dispose();
+                        Routes=Stages=Later=Resolvers=null;
+                        Timers=null;
+                        throw;
                     }
+                    return;
                 }
-                catch
-                {
-                    routes?.Dispose(); stages?.Dispose(); later?.Dispose();
-                    resolvers?.Dispose(); timers?.Dispose();
-                    throw;
-                }
-                Dispose();
-                Routes=routes;
-                Stages=stages;
-                Later=later;
-                Resolvers=resolvers;
-                Timers=timers;
+                Timers.Grow(size);
+                Stages.Grow(layout);
+                Later.Grow(layout);
+                Resolvers.Grow(layout);
+                Routes.Grow(layout);
             }
 
-            internal int Allocate()
+            internal int Allocate(bool append)
             {
-                int slot=Free.Count==0 ? Used++ : Free.Pop();
+                int slot=append || Free.Count==0 ? Used++ : Free.Pop();
                 Generations[slot]++;
                 Live++;
                 return Start+slot;
@@ -131,6 +124,7 @@ namespace DLS.Simulation
         Op SnapshotAt(int rank) => rank<code.Length ? code[rank] : tail[rank];
         void MarkSnapshot(int rank)
         {
+            if(journal!=null) RememberWork(SnapshotAt(rank));
             if(rank<code.Length) current.Mark(rank);
             else tail.Mark(rank);
         }
@@ -205,6 +199,10 @@ namespace DLS.Simulation
 
         void RemoveSnapshotOp(Op op,List<Op> batch)
         {
+            // Retired ranks cannot be visited by recovery. An idle rank is
+            // already represented by absence from the pending-work journal.
+            if(journal!=null && Scheduled(op)!=(false,false,-1L)) RememberWork(op);
+            RetireCallback(op);
             // A resolver belongs to the reader. Retire it while the reader
             // still owns its queue position, including during a batch edit.
             foreach(var pin in op.Read)
@@ -252,12 +250,15 @@ namespace DLS.Simulation
         void InsertSnapshotTree(EventPlan section)
         {
             int n=section.code.Length;
-            tail.Reserve(n);
+            // Opaque callbacks observe each other. Reusing an earlier hole
+            // must never put an appended callback before an existing one.
+            bool append=!section.noCallbacks;
+            tail.Reserve(n,append);
             if(pinCapacity>int.MaxValue/2 || snapshotOrdinal>int.MaxValue/2)
                 RemapResolverSlots();
             var nodes=new SimChip[section.snapshotOrdinal];
             var ranks=new int[n];
-            for(int i=0;i<n;i++) ranks[i]=tail.Allocate();
+            for(int i=0;i<n;i++) ranks[i]=tail.Allocate(append);
             // The order of free slots is unrelated to the new dependency order.
             Array.Sort(ranks);
             for(int i=0;i<n;i++)
@@ -286,12 +287,71 @@ namespace DLS.Simulation
             foreach(ResolverOp resolver in section.conflicts)
             {
                 int slot=resolver.Resolve.Resolver;
-                InsertResolver(resolver,PrecedingResolver(slot));
+                InsertResolver(resolver,PrecedingResolver(resolver.Resolve));
                 AdjustChoices(slot,resolver.Choices.Length);
                 if(indexed) SetResolverActive(resolver,true);
                 QueueResolver(resolver);
                 SectionOpsTouched++;
             }
+        }
+
+        // Callback effects are observable across sibling placements. Only
+        // their stage ranks participate in this permutation. Queued work
+        // follows each owner, including moves across the base/tail boundary.
+        void OrderCallbackStages()
+        {
+            var callbacks=new List<Op>();
+            foreach(var op in required)
+                if(op.Chip.Template?.Extension!=null) callbacks.Add(op);
+            foreach(var op in tail.Required)
+                if(op.Chip.Template?.Extension!=null) callbacks.Add(op);
+            if(callbacks.Count<2) return;
+            var ranks=new int[callbacks.Count];
+            callbacks.Sort((a,b)=>OwnerOrder(a.Chip,b.Chip));
+            var marks=new (bool now,bool later,long due)[callbacks.Count];
+            for(int i=0;i<callbacks.Count;i++)
+            {
+                var op=callbacks[i];
+                RememberWork(op);
+                marks[i]=Scheduled(op);
+                int rank=ranks[i]=op.Rank;
+                if(rank<code.Length)
+                {
+                    current.Unmark(rank);
+                    next.Unmark(rank);
+                }
+                else
+                {
+                    tail.Stages.Unmark(rank-tail.Start);
+                    tail.Later.Unmark(rank-tail.Start);
+                    tail.Required.Remove(op);
+                }
+            }
+            Array.Sort(ranks);
+            var main=new List<Op>();
+            foreach(var op in required)
+                if(op.Chip.Template?.Extension==null) main.Add(op);
+            for(int i=0;i<callbacks.Count;i++)
+            {
+                int rank=ranks[i];
+                var op=callbacks[i];
+                if(rank<code.Length)
+                {
+                    code[rank]=op;
+                    main.Add(op);
+                    if(marks[i].later) next.Mark(rank);
+                }
+                else
+                {
+                    tail[rank]=op;
+                    tail.Required.Add(op);
+                    if(marks[i].later) tail.Later.Mark(rank-tail.Start);
+                }
+                SetRank(op,rank);
+                IndexSnapshotWriter(op);
+                if(marks[i].now) MarkSnapshot(rank);
+            }
+            required=recurrent=main.ToArray();
         }
 
         IEnumerable<Op> SnapshotOperations()

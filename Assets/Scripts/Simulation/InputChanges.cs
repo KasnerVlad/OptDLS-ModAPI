@@ -14,11 +14,23 @@ namespace DLS.Simulation
         int[] active;
         int count;
         internal long Reads, Copies;
+        internal long Revision { get; private set; }
+        internal long DeliveredRevision { get; private set; }
 
         internal void Sample(DevPinInstance[] inputs)
         {
             if(inputs==null) return;
-            if(pins!=inputs)
+            bool changed=pins!=inputs;
+            if(changed && pins!=null && pins.Length==inputs.Length)
+            {
+                // A child edit invalidates the editor's cached array even
+                // when it still contains precisely the same input objects.
+                changed=false;
+                for(int i=0;i<inputs.Length;i++)
+                    if(pins[i]!=inputs[i]) { changed=true; break; }
+                if(!changed) pins=inputs;
+            }
+            if(changed)
             {
                 pins=inputs;
                 levels=new uint[inputs.Length];
@@ -31,11 +43,13 @@ namespace DLS.Simulation
             {
                 uint value=pins[i].Pin.PlayerInputState;
                 if(value==levels[i]) continue;
+                changed=true;
                 levels[i]=value;
                 int word=i>>6;
                 if(dirty[word]==0) active[count++]=word;
                 dirty[word]|=1UL<<(i&63);
             }
+            if(changed) Revision++;
         }
 
         internal void Apply(DevPinInstance[] inputs,SimPin[] dest,bool full)
@@ -46,8 +60,10 @@ namespace DLS.Simulation
                 for(int i=0;i<dest.Length;i++) dest[i].State=levels[i];
                 Copies+=dest.Length;
                 while(count>0) dirty[active[--count]]=0;
+                DeliveredRevision=Revision;
                 return;
             }
+            if(DeliveredRevision==Revision) return;
             while(count>0)
             {
                 int word=active[--count];
@@ -61,6 +77,7 @@ namespace DLS.Simulation
                     bits&=bits-1;
                 }
             }
+            DeliveredRevision=Revision;
         }
     }
 }

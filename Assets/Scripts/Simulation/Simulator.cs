@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Concurrent;
+using System.Collections.Generic;
 using System.Diagnostics;
 using DLS.Description;
 using DLS.Game;
@@ -26,16 +27,87 @@ namespace DLS.Simulation
 		static SimChip[] stack;
 		static int[] remaining;
 		internal static void RestoreViews() => Plan?.RestoreViews();
-		internal static bool TryRelink(SimChip root, Definition updated)
-		{
-			if (!IsPrepared(root) || Plan == null || !Plan.TryRelink(updated)) return false;
-			if (Plan.RelinkedWires != 0 || Plan.RelinkedRemovals != 0)
-			{
-				needsOrderPass = true;
-				Revision++;
-			}
-			return true;
-		}
+#if SIM_TEST || UNITY_EDITOR
+        internal static Action EditFault;
+#endif
+        internal static long RecoveredEdits;
+        internal static void RecoverEdit(EventPlan old,bool priorOrder,bool priorDirty)
+        {
+            external=null;
+            dirty=priorDirty;
+            needsOrderPass=priorOrder;
+            if(old!=null && !priorDirty)
+            {
+                Plan=old.Recover();
+                old.Dispose();
+            }
+            RecoveredEdits++;
+        }
+
+        internal static long ExpandedRoots, UnsupportedEdits;
+        internal static string LastExpansion;
+        static void OpenEditableRoot(SimChip root)
+        {
+            if(!EventPlan.LocalEnabled || !IsPrepared(root) || Plan==null || !Plan.CollapsedRoot) return;
+            // One compiled operation owns every signal in this root. Replay
+            // its hidden samples before replacing it by editable boundaries.
+            var original=Plan;
+            original.RestoreViews();
+            if(root.ImageView) DefinitionCompiler.Materialize(root);
+            Plan=new EventPlan(root,Model==PropagationModel.Snapshot,editableRoot:true);
+            original.Dispose();
+            ExpandedRoots++;
+            LastExpansion="root edit -> sole compiled operation -> all root signals";
+            needsOrderPass=true;
+            external=null;
+        }
+
+        internal static void RefreshDependencies(SimChip owner,ChipLibrary library,SubChipDescription[] affected)
+        {
+            modificationQueue.Enqueue(new SimModifyCommand {
+                type=SimModifyCommand.ModificationType.RefreshDependencies,
+                modifyTarget=owner, lib=library, dependencies=affected
+            });
+        }
+
+        internal static void ReserveDepth(int depth)
+        {
+            if(Model!=PropagationModel.SimpleDLS || stack.Length>=depth) return;
+            stack=new SimChip[depth];
+            remaining=new int[depth];
+        }
+
+        internal static bool TryRelink(SimChip root,Definition updated)
+        {
+            if(!IsPrepared(root) || Plan==null) return false;
+            if(Plan.CollapsedRoot && root.Template?.Hash==updated.Hash &&
+               ChipDescription.NameMatch(root.Template.Source.Name,updated.Source.Name)) return true;
+            OpenEditableRoot(root);
+            using var tx=EditTransaction.Begin(dirty);
+            bool applied;
+            try
+            {
+                ReserveDepth(updated.Depth);
+                applied=Plan.TryRelink(updated);
+                if(applied) Plan.PublishOrderedWork();
+            }
+            catch { tx.Rollback(); throw; }
+            if(!applied)
+            {
+                LastExpansion=Plan.EditFallback;
+                UnsupportedEdits++;
+                tx.Rollback();
+                return false;
+            }
+            if(Plan.RelinkedWires!=0 || Plan.RelinkedRemovals!=0 ||
+               Plan.RelinkedAdditions!=0 || Plan.RelinkedPorts!=0)
+            {
+                if(Plan.RelinkedPorts!=0) external=null;
+                needsOrderPass=true;
+                Revision++;
+            }
+            return true;
+        }
 		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
 		internal static bool IsPrepared(SimChip root) => root==prevRootSimChip && !dirty && Model==activeModel && Pack==packed;
 		internal static bool Prepare(SimChip root,EventPlan prepared=null,int preparedDepth=0)
@@ -796,7 +868,7 @@ namespace DLS.Simulation
 		public static void Configure(SimChip chip, uint[] data)
 		{
 			modificationQueue.Enqueue(new SimModifyCommand { type = SimModifyCommand.ModificationType.Configure,
-				modifyTarget = chip, subChipInternalData = data });
+				modifyTarget = chip, subChipInternalData = (uint[])data.Clone() });
 		}
 
 		internal static bool GroupEdits=Array.IndexOf(Environment.GetCommandLineArgs(),"-separateChildEdits")<0;
@@ -805,51 +877,219 @@ namespace DLS.Simulation
 
 		internal static bool PendingEdits => !modificationQueue.IsEmpty;
 		internal static int PendingEditCount => modificationQueue.Count;
-		public static void ApplyModifications() => ApplyModifications(int.MaxValue);
+		public static void ApplyModifications() => ApplyModifications(PendingEditCount);
 
-		// A worker takes the prefix captured under Project.Boundary. New
-		// commands may be arriving from an unfinished UI frame behind it.
-		internal static void ApplyModifications(int remaining)
+		// One consumer owns the scratch space. A staged child has its own pin
+		// identities, even if it reuses the numeric ID of a removed child.
+		static readonly List<SimModifyCommand> edits = new();
+		static readonly Dictionary<(SimChip owner,int id),SimChip> stagedChildren = new();
+		static readonly Dictionary<(SimChip owner,int id),SimPin> stagedPorts = new();
+		static readonly Dictionary<(SimPin source,SimPin target),int> stagedWires = new();
+		static readonly Dictionary<SimPin,int> degreeChanges = new();
+		static readonly HashSet<SimChip> retired = new();
+
+		static SimulationRandom StageEdits(SimulationRandom random)
 		{
-			if (remaining<=0 || !modificationQueue.TryDequeue(out var cmd)) return;
-			SimChip batch = null;
+			void RequireDisconnected(SimPin pin,bool source)
+			{
+				int degree=source ? pin.ConnectedTargetPins.Length : pin.numInputConnections;
+				if(degree+degreeChanges.GetValueOrDefault(pin)!=0)
+					throw new InvalidOperationException("Remove external wires before deleting a connected port");
+			}
+			for(int i=0;i<edits.Count;i++)
+			{
+				var cmd=edits[i];
+				var owner=cmd.modifyTarget;
+				if(owner.IsRetired(retired))
+				{
+					cmd.skip=true;
+					edits[i]=cmd;
+					continue;
+				}
+				// Image projections have no live wires to validate until the
+				// saved bindings have been materialized.
+				if(owner.ImageView)
+				{
+					if(prevRootSimChip==owner) Plan?.RestoreViews();
+					DefinitionCompiler.Materialize(owner);
+				}
+				SimChip Child(int id) => stagedChildren.TryGetValue((owner,id),out var child)
+					? child : owner.TryGetSubChipFromID(id).chip;
+				SimPin Port(int id) => stagedPorts.TryGetValue((owner,id),out var pin)
+					? pin : owner.IndexedPort(id);
+				SimPin Endpoint(PinAddress address)
+				{
+					int id=address.PinOwnerID;
+					if(stagedPorts.TryGetValue((owner,id),out var pin) && pin!=null) return pin;
+					if(stagedChildren.TryGetValue((owner,id),out var child) && child!=null)
+					{
+						foreach(var p in child.InputPins) if(p.ID==address.PinID) return p;
+						foreach(var p in child.OutputPins) if(p.ID==address.PinID) return p;
+					}
+					else if(!stagedChildren.ContainsKey((owner,id)) && !stagedPorts.ContainsKey((owner,id)))
+						return owner.GetSimPinFromAddress(address);
+					throw new InvalidOperationException("Wire references a retired port");
+				}
+				switch(cmd.type)
+				{
+					case SimModifyCommand.ModificationType.RefreshDependencies:
+						break;
+					case SimModifyCommand.ModificationType.Configure:
+						if(owner.ChipType==ChipType.Rom_256x16 ? cmd.subChipInternalData.Length!=256 :
+						   cmd.subChipInternalData.Length>owner.InternalState.Length)
+							throw new ArgumentException("Invalid component state length");
+						break;
+					case SimModifyCommand.ModificationType.AddSubchip:
+						if(Child(cmd.subChipID)!=null || Port(cmd.subChipID)!=null)
+							throw new InvalidOperationException("Duplicate child ID");
+						var desc=cmd.chipDesc;
+						var definition=cmd.lib.Compiler.Compile(desc,cmd.lib.TryGetChipDescription(desc.Name??"",out var saved) && saved==desc);
+						random??=rng.Fork();
+						cmd.prepared=DefinitionCompiler.Instantiate(definition,cmd.subChipID,cmd.subChipInternalData,random:random);
+						stagedChildren[(owner,cmd.subChipID)]=cmd.prepared;
+						edits[i]=cmd;
+						break;
+					case SimModifyCommand.ModificationType.RemoveSubChip:
+						var child=Child(cmd.removeSubChipID);
+						if(child!=null)
+						{
+							foreach(var pin in child.InputPins) RequireDisconnected(pin,false);
+							foreach(var pin in child.OutputPins) RequireDisconnected(pin,true);
+							retired.Add(child);
+						}
+						stagedChildren[(owner,cmd.removeSubChipID)]=null;
+						break;
+					case SimModifyCommand.ModificationType.AddPin:
+						int id=cmd.simPinToAdd.ID;
+						if(Child(id)!=null || Port(id)!=null) throw new InvalidOperationException("Duplicate port ID");
+						stagedPorts[(owner,id)]=cmd.simPinToAdd;
+						break;
+					case SimModifyCommand.ModificationType.RemovePin:
+						owner.IndexView();
+						var removed=Port(cmd.removePinID);
+						if(removed!=null) RequireDisconnected(removed,removed.isInput);
+						stagedPorts[(owner,cmd.removePinID)]=null;
+						break;
+					default:
+						var source=Endpoint(cmd.sourcePinAddress);
+						var target=Endpoint(cmd.targetPinAddress);
+						if(source.Width!=target.Width || source.isInput!=(source.parentChip==owner) ||
+						    target.isInput!=(target.parentChip!=owner))
+							throw new InvalidOperationException("Incompatible wire endpoints");
+						var pair=(source,target);
+						if(!stagedWires.TryGetValue(pair,out int count))
+							foreach(var destination in source.ConnectedTargetPins) if(destination==target) count++;
+						int delta=cmd.type==SimModifyCommand.ModificationType.AddConnection ? 1 : -1;
+						count+=delta;
+						if(count<0) throw new InvalidOperationException("Missing wire in transaction");
+						stagedWires[pair]=count;
+						degreeChanges[source]=degreeChanges.GetValueOrDefault(source)+delta;
+						degreeChanges[target]=degreeChanges.GetValueOrDefault(target)+delta;
+						break;
+				}
+			}
+			return random;
+		}
+
+		// A worker takes only the prefix captured under Project.Boundary.
+		// Validate it before mutating live objects, queues or the RNG.
+		static void ClearStaging()
+		{
+			edits.Clear();
+			stagedChildren.Clear();
+			stagedPorts.Clear();
+			stagedWires.Clear();
+			degreeChanges.Clear();
+			retired.Clear();
+		}
+
+		internal static void ApplyModifications(int remaining, Func<int> nextPrefix=null)
+		{
+			if(remaining<=0 || !modificationQueue.TryDequeue(out var first)) return;
+			if(first.type!=SimModifyCommand.ModificationType.Configure) OpenEditableRoot(first.modifyTarget);
+			using var tx=EditTransaction.Begin(dirty);
 			try
 			{
+				bool applied=false;
+				SimulationRandom random=null;
 				do
 				{
-					if (batch != null && (batch != cmd.modifyTarget || !ChangesChildren(cmd)))
+					edits.Add(first);
+					// A definition can replace children and initialize memory. Validate
+					// subsequent commands against the resulting graph and RNG state.
+					while(--remaining>0 && edits[^1].type!=SimModifyCommand.ModificationType.RefreshDependencies &&
+					      modificationQueue.TryDequeue(out var next)) edits.Add(next);
+					random=StageEdits(random);
+					SimChip batch=null;
+					for(int i=0;i<edits.Count;i++)
 					{
-						batch.PublishChildBatch();
-						batch = null;
+						var cmd=edits[i];
+						if(cmd.skip) continue;
+						if(cmd.type==SimModifyCommand.ModificationType.Configure) tx.SaveConfig(cmd.modifyTarget);
+						else tx.Save(cmd.modifyTarget);
+						if(batch!=null && (batch!=cmd.modifyTarget || !ChangesChildren(cmd)))
+						{
+							batch.PublishChildBatch();
+							batch=null;
+						}
+						if(GroupEdits && batch==null && ChangesChildren(cmd) && IsPrepared(cmd.modifyTarget) &&
+						   i+1<edits.Count && edits[i+1].modifyTarget==cmd.modifyTarget &&
+						   ChangesChildren(edits[i+1]) && cmd.modifyTarget.BeginChildBatch())
+							batch=cmd.modifyTarget;
+						if(cmd.type==SimModifyCommand.ModificationType.RefreshDependencies)
+						{
+							random??=rng.Fork();
+							if(!IsPrepared(cmd.modifyTarget) ||
+							   !Plan.TryRelink(null,random,cmd.lib.Compiler,cmd.dependencies))
+							{
+								UnsupportedEdits++;
+								LastExpansion=Plan?.EditFallback??"dependency plan changed";
+								throw new InvalidOperationException(LastExpansion);
+							}
+							if(Plan.RelinkedWires+Plan.RelinkedRemovals+Plan.RelinkedAdditions+Plan.RelinkedPorts==0)
+								continue;
+							needsOrderPass=true;
+							applied=true;
+							continue;
+						}
+						ApplyModification(cmd);
+#if SIM_TEST || UNITY_EDITOR
+						EditFault?.Invoke();
+#endif
+						applied=true;
 					}
-					if (remaining>1 && GroupEdits && batch == null && ChangesChildren(cmd) && IsPrepared(cmd.modifyTarget) &&
-					    modificationQueue.TryPeek(out var following) && following.modifyTarget == cmd.modifyTarget &&
-					    ChangesChildren(following) && cmd.modifyTarget.BeginChildBatch())
-						batch = cmd.modifyTarget;
-					ApplyModification(cmd);
-				} while (--remaining>0 && modificationQueue.TryDequeue(out cmd));
+					batch?.PublishChildBatch();
+					ClearStaging();
+					// The worker re-enters the frame lock here. A superseding
+					// prefix stays in this journal and shares the staged RNG.
+					if(remaining==0) remaining=nextPrefix?.Invoke()??0;
+				} while(remaining>0 && modificationQueue.TryDequeue(out first));
+				tx.CheckRevision();
+				Plan?.PublishOrderedWork();
+				if(random!=null) rng.CopyFrom(random);
+				if(applied) Revision++;
 			}
-			finally
+			catch
 			{
-				batch?.PublishChildBatch();
-				Revision++;
+				// A dependency splits validation into several segments. Reject
+				// the rest of this captured prefix, preserving newer UI frames.
+				while(remaining-->0 && modificationQueue.TryDequeue(out _)) { }
+				tx.Rollback();
+				throw;
 			}
+			finally { ClearStaging(); }
 		}
 
 		static void ApplyModification(SimModifyCommand cmd)
 		{
-            if(cmd.modifyTarget.ImageView)
-            {
-                if(prevRootSimChip==cmd.modifyTarget) Plan?.RestoreViews();
-                DefinitionCompiler.Materialize(cmd.modifyTarget);
-            }
 			if (cmd.type == SimModifyCommand.ModificationType.Configure)
 			{
 				cmd.modifyTarget.UpdateInternalState(cmd.subChipInternalData);
-				Plan?.Refresh();
+				Plan?.RefreshConfiguration(cmd.modifyTarget);
 				return;
 			}
 			needsOrderPass = true;
+			bool prepared=IsPrepared(cmd.modifyTarget) && Plan!=null && EventPlan.LocalEnabled;
 			if(cmd.type is SimModifyCommand.ModificationType.AddPin or SimModifyCommand.ModificationType.RemovePin &&
 			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
 			   Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID))
@@ -870,29 +1110,22 @@ namespace DLS.Simulation
 			}
 			if(cmd.type is SimModifyCommand.ModificationType.AddSubchip or SimModifyCommand.ModificationType.RemoveSubChip)
 			{
-				var added=cmd.type==SimModifyCommand.ModificationType.AddSubchip
-					? BuildSimChip(cmd.chipDesc,cmd.lib,cmd.subChipID,cmd.subChipInternalData) : null;
+				var added=cmd.prepared;
 				bool local=IsPrepared(cmd.modifyTarget) && Plan!=null &&
 					Plan.TrySection(cmd.modifyTarget,added,cmd.removeSubChipID);
-                if(local && added!=null && Model==PropagationModel.SimpleDLS)
-                {
-                    int depth=1+Depth(added);
-                    if(stack.Length<depth)
-                    {
-                        stack=new SimChip[depth];
-                        remaining=new int[depth];
-                    }
-                }
+                if(local && added!=null && Model==PropagationModel.SimpleDLS) ReserveDepth(1+Depth(added));
 				cmd.modifyTarget.Template=null;
 				cmd.modifyTarget.Region=null;
 				if(!local)
 				{
+					if(prepared) { UnsupportedEdits++; LastExpansion=Plan.EditFallback??"section rejected"; }
 					dirty=true;
 					if(added!=null) cmd.modifyTarget.AddSubChip(added);
 					else cmd.modifyTarget.RemoveSubChip(cmd.removeSubChipID);
 				}
 				return;
 			}
+			if(prepared) { UnsupportedEdits++; LastExpansion=Plan.EditFallback??"port rejected"; }
 			dirty=true;
 			cmd.modifyTarget.Template = null;
 			cmd.modifyTarget.Region = null;
@@ -947,12 +1180,15 @@ namespace DLS.Simulation
 				AddConnection,
 				RemoveConnection,
 				AddPin,
-				RemovePin
+				RemovePin,
+				RefreshDependencies
 			}
 
 			public ModificationType type;
-			public SimChip modifyTarget;
+			public SimChip modifyTarget, prepared;
+			public bool skip;
 			public ChipDescription chipDesc;
+			public SubChipDescription[] dependencies;
 			public ChipLibrary lib;
 			public int subChipID;
 			public uint[] subChipInternalData;
