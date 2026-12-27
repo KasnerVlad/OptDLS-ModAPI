@@ -419,6 +419,20 @@ namespace DLS.Simulation
 			if(IndexedPort(removePinID)!=null) pinMap.Remove((removePinID,0));
 		}
 
+		// StageEdits has already resolved a unique root pin. Only the
+		// changed side needs a copy, even when a port changes direction.
+		internal int RemovePort(SimPin pin)
+		{
+			ref var pins=ref (pin.isInput ? ref InputPins : ref OutputPins);
+			int index=Array.IndexOf(pins,pin);
+			var kept=new SimPin[pins.Length-1];
+			Array.Copy(pins,kept,index);
+			Array.Copy(pins,index+1,kept,index,kept.Length-index);
+			pins=kept;
+			pinMap.Remove((pin.ID,0));
+			return index;
+		}
+
 		public void AddSubChip(SimChip subChip)
 		{
 			if(pinMap!=null)

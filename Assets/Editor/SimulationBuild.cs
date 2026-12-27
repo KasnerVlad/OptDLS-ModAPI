@@ -21,6 +21,26 @@ public static class SimulationBuild
 
     public static void Profile() => BuildPlayer(true,true);
 
+    // Run in a disposable project copy. Never replace an existing release.
+    public static void Versioned()
+    {
+        var args=Environment.GetCommandLineArgs();
+        int index=Array.IndexOf(args,"-simVersion");
+        if(index<0 || index+1>=args.Length || !Regex.IsMatch(args[index+1],@"\A1\.4\.5\.[1-8]\z"))
+            throw new ArgumentException("Specify -simVersion 1.4.5.N");
+        string version=args[index+1];
+        bool tests=Array.IndexOf(args,"-simCheckBuild")>=0;
+        string path="Builds/v"+version+(tests ? "-test" : "");
+        if(System.IO.Directory.Exists(path)) throw new InvalidOperationException("Build already exists: "+path);
+        string original=PlayerSettings.bundleVersion;
+        try
+        {
+            PlayerSettings.bundleVersion=version;
+            BuildPlayer(tests,false,path+"/OptDLS.exe");
+        }
+        finally { PlayerSettings.bundleVersion=original; }
+    }
+
     static void BuildPlayer(bool tests,bool profile=false,string candidate=null)
     {
         var report = BuildPipeline.BuildPlayer(new BuildPlayerOptions

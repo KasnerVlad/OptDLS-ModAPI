@@ -21,6 +21,9 @@ namespace DLS.Simulation
             return Mixed!=null;
         }
 
+#if SIM_TEST || UNITY_EDITOR
+        internal int MixedBinds,OrderPasses;
+#endif
         void BindMixed()
         {
             mixedPending=false;
@@ -38,6 +41,9 @@ namespace DLS.Simulation
             // resolution phases. Keep those in EventPlan.
             if(snapshot && nested && ConflictCount!=0) return;
             Mixed=new MixedPlan(root,snapshot);
+#if SIM_TEST || UNITY_EDITOR
+            MixedBinds++;
+#endif
         }
 
         internal int RunMixed(int limit,ref int stop,long started)
@@ -76,6 +82,7 @@ namespace DLS.Simulation
         Stack<int>[] vacant;
 #if SIM_TEST || UNITY_EDITOR
         internal int AppendedRanks => appended;
+        internal bool ContainsPort(SimPin pin) => Locate(pin,out _) || Array.IndexOf(pins,pin)>=0;
         internal int EditedSections;
 #endif
         readonly bool snapshot;
@@ -208,6 +215,20 @@ namespace DLS.Simulation
         bool Locate(SimPin pin,out (int index,int rank) address) =>
             addresses.TryGetValue(pin,out address) ||
             addedAddresses!=null && addedAddresses.TryGetValue(pin,out address);
+
+        // Free root ports have no routes and need no kernel storage. Retire
+        // an original slot by identity. A later wire to a new generation
+        // will miss Locate and request a fresh layout before the next batch.
+        internal bool ForgetPort(SimPin pin)
+        {
+            if(addresses==null) return false;
+            if(!addresses.TryGetValue(pin,out var address)) return true;
+            if(address.rank!=0 || positions[address.index]!=0) return false;
+            addresses.Remove(pin);
+            pins[address.index]=null;
+            slots[address.index]=default;
+            return true;
+        }
 
         // A disconnected independent leaf can keep its own mixed execution
         // rank even when the interpreter moves another leaf into the gap.

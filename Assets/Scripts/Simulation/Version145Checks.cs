@@ -1253,7 +1253,7 @@ namespace DLS.Simulation
                     Simulator.RunSimulationStep(root,null,audio);
                     if(local && t>1)
                         Check((Simulator.OrderedChildren!=before)==
-                            (t is 5 or 6 || !EventPlan.StableSections && (t is 9 or 11)),"wire batch fallback "+t);
+                            (!EventPlan.StablePorts && (t is 5 or 6) || !EventPlan.StableSections && (t is 9 or 11)),"wire batch fallback "+t);
                     if(t>0)
                     {
                         int remaining=7;
@@ -1713,7 +1713,7 @@ namespace DLS.Simulation
         static void VerifyRootPorts145()
         {
             using var log=new StreamWriter(folder+"/root-ports145.csv"){AutoFlush=true};
-            log.WriteLine("size,mode,tick,inputs,outputs,samples,writes,metadata_ports,builds,ordered,apply_us,total_us,draws,pcg,hash,metadata");
+            log.WriteLine("size,mode,tick,inputs,outputs,samples,writes,metadata_ports,builds,ordered,apply_us,total_us,draws,pcg,hash,metadata,stable_ports");
             var nand=library.GetChipDescription("NAND");
             bool index=EventPlan.IndexPorts;
             try
@@ -1836,7 +1836,7 @@ namespace DLS.Simulation
                                 Check(metadata==(t is 35 or 47 ? 0 : connected+driven),$"port stamp {n}/{t}");
                             }
                             double us=1e6/Stopwatch.Frequency;
-                            log.WriteLine($"{n},{mode},{t},{connected},{driven},{samples},{writes},{metadata},{builds},{ordered},{(applied-start)*us:F2},{(end-start)*us:F2},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16}");
+                            log.WriteLine($"{n},{mode},{t},{connected},{driven},{samples},{writes},{metadata},{builds},{ordered},{(applied-start)*us:F2},{(end-start)*us:F2},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{EventPlan.StablePorts}");
                         }
                     }
                 }
@@ -2128,10 +2128,70 @@ namespace DLS.Simulation
             }
         }
 
-        static void VerifyOrderedStorage145()
+        // Keep the same timed window in the pre-change and shipping test trees.
+        static void PortBench145(int size)
+        {
+            const int id=987654;
+            var c=new Circuit();
+            var x=c.Input();
+            c.Input();
+            c.Output(c.Gate("NAND",x));
+            for(int j=1;j<size;j++) c.Gate("NAND");
+            var desc=c.Description("port latency");
+            Simulator.Model=PropagationModel.SimpleDLS;
+            Simulator.Native=Simulator.UseTables=false;
+            Simulator.stepsPerClockTransition=4;
+            double us=1e6/Stopwatch.Frequency;
+            using var log=new StreamWriter(folder+"/ports145.csv");
+            log.WriteLine("size,run,action,open_us,open_bytes,apply_us,step_us,total_us,batch_us,repeat_us,end_us,bytes,ordered,executed,batch_ops,mixed,hash,metadata,draws,pcg");
+            for(int run=-3;run<31;run++)
+            {
+                Simulator.Reset(619);
+                var audio=new SimAudio();
+                long memory=GC.GetAllocatedBytesForCurrentThread();
+                long opening=Stopwatch.GetTimestamp();
+                var root=Simulator.BuildSimChip(desc,library);
+                root.InputPins[0].State=root.InputPins[1].State=0;
+                Simulator.Prepare(root);
+                double open=(Stopwatch.GetTimestamp()-opening)*us;
+                long allocated=AllocatedSince(memory);
+                Simulator.RunSimulationStep(root,null,audio);
+                Simulator.RunSimulationStep(root,null,audio);
+                void Batch()
+                {
+                    int left=5;
+                    while(left>0) left-=Simulator.RunBatch(root,null,audio,left);
+                }
+                foreach(string action in new[]{"add","remove","repeat-add","repeat-remove","control"})
+                {
+                    if(action.EndsWith("add")) Simulator.AddPin(root,id,false,1);
+                    else if(action.EndsWith("remove")) Simulator.RemovePin(root,id);
+                    var plan=Simulator.Plan;
+                    long ordered=Simulator.OrderedChildren, executed=plan.Executed;
+                    memory=GC.GetAllocatedBytesForCurrentThread();
+                    long start=Stopwatch.GetTimestamp();
+                    Simulator.ApplyModifications();
+                    long applied=Stopwatch.GetTimestamp();
+                    Simulator.RunSimulationStep(root,null,audio);
+                    long step=Stopwatch.GetTimestamp();
+                    long ops=plan.Executed;
+                    Batch();
+                    long batch=Stopwatch.GetTimestamp();
+                    Batch();
+                    long end=Stopwatch.GetTimestamp();
+                    long bytes=AllocatedSince(memory);
+                    Check(Simulator.Plan==plan && root.OutputPins.Length==(action.EndsWith("add") ? 2 : 1),"port benchmark layout");
+                    if(run<0) continue;
+                    log.WriteLine($"{size},{run},{action},{open:F2},{allocated},{(applied-start)*us:F2},{(step-applied)*us:F2},{(step-start)*us:F2},{(batch-step)*us:F2},{(end-batch)*us:F2},{(batch-start)*us:F2},{bytes},{Simulator.OrderedChildren-ordered},{ops-executed},{plan.Executed-ops},{plan.Mixed!=null},{Digest(root,1):x16},{OrderMetadata(root,1):x16},{Simulator.rng.draws},{Simulator.Pcg}");
+                }
+            }
+            Simulator.Reset();
+        }
+
+        static void VerifyOrderedStorage145(int size=0)
         {
             using var log=new StreamWriter(folder+"/ordered-storage145.csv"){AutoFlush=true};
-            log.WriteLine("size,local,tick,ops,capacity,growth,moved,added,removed,draws,pcg,hash,metadata,apply_us,total_us,mode,retained,ordered,executed,paged");
+            log.WriteLine("size,local,tick,ops,capacity,growth,moved,added,removed,draws,pcg,hash,metadata,apply_us,total_us,mode,retained,ordered,executed,paged,step_us,passes,binds,reason");
             var model=Simulator.Model;
             bool stable=EventPlan.StableSections,wires=EventPlan.StableWires,branches=EventPlan.BranchWires;
             bool local=EventPlan.LocalEnabled,native=Simulator.Native,tables=Simulator.UseTables;
@@ -2142,7 +2202,7 @@ namespace DLS.Simulation
                 EventPlan.StableWires=EventPlan.BranchWires=true;
                 var nand=library.GetChipDescription("NAND");
                 const int id=987654;
-                foreach(int n in new[]{1,61,62,63,64,129,513,4097})
+                foreach(int n in size==0 ? new[]{1,61,62,63,64,129,513,4097} : new[]{size})
                 {
                     var c=new Circuit();
                     var x=c.Input();
@@ -2170,6 +2230,7 @@ namespace DLS.Simulation
                             long ordered=Simulator.OrderedChildren,executed=prior?.Executed??0;
                             long kept=prior?.RetainedSections??0;
                             long moved=prior?.OrderedMoves??0,growth=prior?.OrderedGrowth??0;
+                            int passes=prior?.OrderPasses??0,binds=prior?.MixedBinds??0;
                             if(t>=2 && t<34)
                             {
                                 switch((t-2)%4)
@@ -2212,6 +2273,8 @@ namespace DLS.Simulation
                             long end=Stopwatch.GetTimestamp();
                             var plan=Simulator.Plan;
                             kept=plan.RetainedSections-kept;
+                            passes=plan.OrderPasses-(prior==plan ? passes : 0);
+                            binds=plan.MixedBinds-(prior==plan ? binds : 0);
                             ordered=Simulator.OrderedChildren-ordered;
                             executed=plan.Executed-(prior==plan ? executed : 0);
                             moved=plan.OrderedMoves-moved;
@@ -2227,6 +2290,10 @@ namespace DLS.Simulation
                                 if(t>=2 && t<34) Check((t==2 || growth==0) && moved<=2,$"ordered prefix copied {n}/{t}");
                                 if(t==38) Check(growth==0 && moved<=140,"excessive batch moves");
                                 if(t==45) Check(plan.SectionsAdded==81 && plan.SectionsRemoved==81,"missing ordered edits");
+                                if(t==45) Check(ordered==0 && executed==n+2,"forced Refresh did not drain all ranks");
+                                if(t is 43 or 44 && EventPlan.StablePorts)
+                                    Check(ordered==0 && executed<=3 && passes==0 && binds==0 && plan.CheckOrderSlots(),
+                                        $"port traversed neighbours {n}/{mode}/{t}: {plan.EditFallback}");
                                 if(mode==2 && t>=2 && t<=38)
                                 {
                                     Check(ordered==0 && plan.CheckOrderSlots(),$"unexpected section pass {n}/{t}");
@@ -2236,11 +2303,14 @@ namespace DLS.Simulation
                                 }
                             }
                             double us=1e6/Stopwatch.Frequency;
-                            log.WriteLine($"{n},{enabled},{t},{plan.Count},{plan.OrderedCapacity},{growth},{moved},{plan.SectionsAdded},{plan.SectionsRemoved},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2},{mode},{kept},{ordered},{executed},1");
+                            string reason=t==45 ? "Refresh" : !enabled ? "recompile" :
+                                t is 43 or 44 ? plan.EditFallback??"interface" :
+                                t is 40 or 41 ? "driver transition" : t==42 ? "pending refresh" : passes>0 ? "order" : "stable";
+                            log.WriteLine($"{n},{enabled},{t},{plan.Count},{plan.OrderedCapacity},{growth},{moved},{plan.SectionsAdded},{plan.SectionsRemoved},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2},{mode},{kept},{ordered},{executed},1,{(end-applied)*us:F2},{passes},{binds},{reason}");
                         }
                     }
                 }
-                VerifySectionMarks145();
+                if(size==0) VerifySectionMarks145();
             }
             finally
             {
@@ -3536,6 +3606,24 @@ namespace DLS.Simulation
                         Check(dev.Elements.Count==3*cursor && dev.SimChip.SubChips.Length==1+3*cursor &&
                               dev.Elements.All(e=>dev.SimChip.TryGetSubChipFromID(e.ID).success) &&
                               plan==Simulator.Plan && Simulator.simulationFrame==t+2,"undo group "+t);
+                    }
+                    var output=new DevPinInstance(new PinDescription{ID=9011,BitCount=PinBitCount.Bit1},false);
+                    dev.AddNewDevPin(output,false);
+                    dev.UndoController.RecordAddElements(new List<IMoveable>{output},false);
+                    long generation=0;
+                    for(int i=0;i<3;i++)
+                    {
+                        if(i==1) dev.UndoController.TryUndo();
+                        if(i==2) dev.UndoController.TryRedo();
+                        long revision=Simulator.Revision,frame=Simulator.simulationFrame;
+                        Simulator.ApplyModifications();
+                        var live=dev.SimChip.IndexedPort(output.ID);
+                        Check((live==null)==(i==1) && Simulator.Revision==revision+1 &&
+                              Simulator.simulationFrame==frame && Simulator.Plan==plan,"paused port undo "+i);
+                        if(i==0) generation=live.Generation;
+                        if(i==2) Check(live.Generation!=generation,"redo reused a port generation");
+                        Simulator.RunSimulationStep(dev.SimChip,null,audio);
+                        Check(Simulator.simulationFrame==frame+1,"port undo step");
                     }
                 }
             }
@@ -5312,6 +5400,7 @@ namespace DLS.Simulation
                 VerifySections145(false);
                 VerifySections145(true);
                 VerifyOrderedStorage145();
+                VerifyPorts145();
                 VerifyOrderedTimers145();
                 VerifyEditGroups145();
                 VerifySnapshotPages145();

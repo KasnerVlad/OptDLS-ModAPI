@@ -389,6 +389,9 @@ namespace DLS.Simulation
 
         internal void AfterOrderPass(bool reordered)
         {
+#if SIM_TEST || UNITY_EDITOR
+            OrderPasses++;
+#endif
             ResetStableWires(true);
             if(reordered || reindexChildren)
             {

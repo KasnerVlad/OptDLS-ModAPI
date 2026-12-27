@@ -79,6 +79,23 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-verifyPorts145"))
+            {
+                VerifyPorts145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            int storage=Array.IndexOf(args,"-orderedStorage145");
+            int ports=Array.IndexOf(args,"-portBench145");
+            if(storage>=0 || ports>=0)
+            {
+                int size=int.Parse(args[(storage>=0 ? storage : ports)+1]);
+                if(size<1) throw new ArgumentOutOfRangeException(nameof(size));
+                if(storage>=0) VerifyOrderedStorage145(size);
+                else PortBench145(size);
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-verifyEdits145"))
             {
                 VerifyEditGroups145();

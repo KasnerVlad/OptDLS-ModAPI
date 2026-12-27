@@ -268,18 +268,21 @@ def verify_root_ports(path):
             assert all(r[k]==ref[k] for k in ('inputs','outputs','draws','pcg','hash','metadata')),r
             # A reused output ID becomes a new input on ticks 52 and 53.
             width=n+int(t in (52,53))
-            entry=m==2 and width>=64
+            stable=r.get('stable_ports')=='True'
+            entry=m==2 and (n if stable else width)>=64
             exit_index=m==2 and n>=64
-            assert int(r['builds'])==int((entry or exit_index) and t in (2,41,46,53,55)),r
+            rebuilds=(2,41) if stable else (2,41,46,53,55)
+            assert int(r['builds'])==int((entry or exit_index) and t in rebuilds),r
             if m==0:continue
-            fallback=t in (0,39,40,44,45,52,54)
+            fallback=t in (0,39,40) or not stable and t in (44,45,52,54)
             assert int(r['ordered'])==int(fallback),r
             if fallback or t in (1,49):continue
             dense=n==65 and t==2
             inputs=int(r['inputs']) if entry and not dense else width
-            outputs=int(r['outputs']) if exit_index and not dense else n
+            output_width=n+int(t==44)
+            outputs=int(r['outputs']) if exit_index and not dense else output_width
             assert int(r['samples'])==inputs,r
-            assert int(r['writes'])<=inputs+(0 if exit_index else n),r
+            assert int(r['writes'])<=inputs+(0 if exit_index else output_width),r
             assert int(r['metadata_ports'])==(0 if t in (35,47) else inputs+outputs),r
     print('root ports',len(rows))
     return groups
@@ -340,7 +343,7 @@ def compare_rc9y(checks):
             assert all(a[k]==b[k] for k in keys),(name,b)
         print('matched RC9Y',name,len(old))
 
-def verify_ordered_storage(path):
+def verify_ordered_storage(path, size=None):
     groups=defaultdict(list)
     rows=read(path)
     modes=range(3 if 'mode' in rows[0] else 2)
@@ -348,7 +351,7 @@ def verify_ordered_storage(path):
         mode=int(r.get('mode',r['local']=='True'))
         assert (r['local']=='True')==(mode!=0),r
         groups[int(r['size']),mode].append(r)
-    sizes=(1,61,62,63,64,129,513,4097)
+    sizes=(1,61,62,63,64,129,513,4097) if size is None else (size,)
     assert set(groups)=={(n,m) for n in sizes for m in modes}
     for n,mode in sorted(groups):
         if mode==0:continue
@@ -379,6 +382,10 @@ def verify_ordered_storage(path):
                 inserted=int(b['added'])-int(local[t-1]['added'])
                 assert int(b['ordered'])==0 and int(b['executed'])<=3+inserted,b
             if mode==1 and changes:assert int(b['ordered'])==n+extra,b
+            if t in (43,44) and 'reason' in b and b['reason']!='disabled':
+                assert b['reason']=='interface' and b['ordered']==b['passes']==b['binds']=='0',b
+                assert int(b['executed'])<=3,b
+            if t==45:assert int(b['executed'])==n+2 and b['ordered']=='0',b
         assert local[-1]['added']==local[-1]['removed']=='81'
     print('ordered storage',sum(map(len,groups.values())))
     return groups
@@ -629,12 +636,17 @@ def compare_ordered_wires(checks):
         result=[]
         for n,mode in sorted(storage[0]):
             if mode==0:continue
-            for phase,start in [('insert',6),('remove',9)]:
-                samples=[g[n,mode][start:34:4] for g in storage]
+            phases=[('insert',6),('remove',9),('one-driver',39),('conflict',40),
+                    ('one-again',41),('disconnect',42),('add-output',43),
+                    ('remove-output',44),('forced-refresh',45)]
+            for phase,start in phases:
+                samples=[g[n,mode][start:34:4] if start<39 else [g[n,mode][start]] for g in storage]
                 def typical(k):return round(median(median(float(r[k]) for r in group) for group in samples),3)
                 result.append(dict(size=n,phase=phase,runs=len(samples),samples=len(samples[0]),
                     capacity=samples[0][0]['capacity'],max_moved=max(int(r['moved']) for r in samples[0]),
-                    apply_us=typical('apply_us'),total_us=typical('total_us')))
+                    apply_us=typical('apply_us'),total_us=typical('total_us'),
+                    step_us=round(median(median(float(r['total_us'])-float(r['apply_us']) for r in group)
+                                         for group in samples),3)))
                 if 'mode' in samples[0][0]:
                     result[-1].update(mode=mode,max_ordered=max(int(r['ordered']) for r in samples[0]),
                                       max_executed=max(int(r['executed']) for r in samples[0]))

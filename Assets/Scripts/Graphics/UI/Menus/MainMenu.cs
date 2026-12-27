@@ -76,7 +76,9 @@ namespace DLS.Graphics
 		static string loadError;
 
 		static readonly string authorString = "Created by: Sebastian Lague";
-		static readonly string versionString = $"Version: {Main.DLSVersion} ({Main.LastUpdatedString})";
+		static readonly string versionString = Application.version.StartsWith("1.4.5.",StringComparison.Ordinal)
+			? $"OptDLS {Application.version} (DLS {Main.DLSVersion})"
+			: $"Version: {Main.DLSVersion} ({Main.LastUpdatedString})";
 		static string SelectedProjectName => allProjectDescriptions[selectedProjectIndex].ProjectName;
 
 		static string FormatButtonString(string s) => capitalize ? s.ToUpper() : s;

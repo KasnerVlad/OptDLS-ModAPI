@@ -591,30 +591,56 @@ namespace DLS.Simulation
 
         // Ports on an expanded root retain their two existing boundary ranks.
         // Connected pins must first go through the ordinary wire deletion path.
-        internal bool TryPort(SimChip chip,SimPin added,int removed)
+        internal bool TryPort(SimChip chip,SimPin added,int removed,bool orderRequested,out bool input)
         {
+            input=false;
             if(!LocalEnabled || chip!=root || single!=null ||
                codeCount<2) return false;
             var entry=SnapshotAt(root.Entry);
             if(entry==null || !entry.Boundary || entry.Chip!=root || entry.Write!=root.InputPins) return false;
             var exit=SnapshotAt(root.Exit);
             if(exit==null || !exit.ExitBoundary || exit.Chip!=root || exit.Write!=root.OutputPins) return false;
-            if(added!=null) root.AddPin(added,added.isInput);
+            var pin=added??root.IndexedPort(removed);
+            if(pin==null || pin.ConnectedTargetPins.Length!=0 || pin.numInputConnections!=0)
+            {
+                EditFallback="missing or connected port";
+                return false;
+            }
+            input=pin.isInput;
+            EditFallback=PortOrderFallback(orderRequested);
+            int index=-1;
+            if(added!=null) root.AddPin(pin,input);
+            else index=root.RemovePort(pin);
+            var boundary=input ? entry : exit;
+            boundary.Read=boundary.Write=input ? root.InputPins : root.OutputPins;
+            if(added!=null)
+            {
+                added.Consumer=boundary.Rank;
+                AppendRootSlot(added);
+            }
+            if(input)
+            {
+                // Preserve the sampled levels (including pending changes)
+                // and the old image owned by the transaction journal.
+                var levels=new uint[root.InputPins.Length];
+                if(added!=null) Array.Copy(external,levels,external.Length);
+                else
+                {
+                    Array.Copy(external,levels,index);
+                    Array.Copy(external,index+1,levels,index,levels.Length-index);
+                }
+                external=levels;
+            }
+            if(EditFallback==null && added==null && Mixed!=null && !Mixed.ForgetPort(pin))
+                EditFallback="unverified batch slot";
+            if(EditFallback==null) KeepPortOrder(input);
             else
             {
-                var pin=root.IndexedPort(removed)??root.InputPins.Concat(root.OutputPins).FirstOrDefault(p=>p.ID==removed);
-                if(pin==null || pin.ConnectedTargetPins.Length!=0 || pin.numInputConnections!=0) return false;
-                root.RemovePin(removed);
+                ResetStableWires();
+                MarkSnapshot(entry.Rank);
+                MarkSnapshot(exit.Rank);
+                Mixed=null;
             }
-            ResetStableWires();
-            entry.Read=entry.Write=root.InputPins;
-            exit.Read=exit.Write=root.OutputPins;
-            if(added!=null) added.Consumer=added.isInput?entry.Rank:exit.Rank;
-            AppendRootSlot(added);
-            if(external.Length!=root.InputPins.Length) external=new uint[root.InputPins.Length];
-            MarkSnapshot(entry.Rank);
-            MarkSnapshot(exit.Rank);
-            Mixed=null;
             LocalChanges++;
             return true;
         }
@@ -954,7 +980,7 @@ namespace DLS.Simulation
             RememberWork(producer);
             RememberWork(consumer);
             TrackStableWire(source,target,producer,consumer,adding);
-            if(!wirePending || Mixed!=null && !Mixed.TryWire(source,target,adding)) Mixed=null;
+            if(pendingEdit==StableEdit.None || Mixed!=null && !Mixed.TryWire(source,target,adding)) Mixed=null;
             LocalChanges++;
             EditFallback=null;
             return true;

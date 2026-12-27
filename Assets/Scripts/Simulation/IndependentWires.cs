@@ -7,6 +7,7 @@ namespace DLS.Simulation
     internal sealed partial class EventPlan
     {
         internal static bool StableWires=Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedWireEdits")<0;
+        internal static bool StablePorts=Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedPortEdits")<0;
         internal static bool BranchWires=Array.IndexOf(Environment.GetCommandLineArgs(),"-noBranchWires")<0;
         internal static bool IndexPorts=Array.IndexOf(Environment.GetCommandLineArgs(),"-scanRootPorts")<0;
         internal static bool StampWires=Array.IndexOf(Environment.GetCommandLineArgs(),"-scanChildInputs")<0;
@@ -23,7 +24,9 @@ namespace DLS.Simulation
         internal long ChildInputChecks,DenseStamps,FixedStamps,FixedBuilds;
 #endif
         WireOrder wireOrder;
-        bool canCheckWires, wirePending;
+        enum StableEdit { None, Interface, Dependencies }
+        StableEdit pendingEdit;
+        bool canCheckWires;
         List<SimChip> rotatingScopes,branchScopes;
         HashSet<SimPin> nestedTargets;
         ReadyChildren nestedReady;
@@ -39,12 +42,16 @@ namespace DLS.Simulation
         sealed class ConnectedPorts
         {
             const int Small=8;
-            readonly SimPin[] all;
+            SimPin[] all;
             Dictionary<SimPin,int> slots;
             internal SimPin[] Pins=new SimPin[Small];
             internal int Count;
 
             internal ConnectedPorts(SimPin[] pins) => all=pins;
+
+            // A free port never enters the connected subset. Dense scans
+            // and future compaction must still see the new public array.
+            internal void Resize(SimPin[] pins) => all=pins;
 
             // Collect a small set during validation. Counting beyond this
             // limit avoids allocating an index for a fully connected bus.
@@ -89,7 +96,7 @@ namespace DLS.Simulation
                 }
                 else if(adding)
                 {
-                    if(Count==Pins.Length) Array.Resize(ref Pins,Math.Min(all.Length,Count*2));
+                    if(Count==Pins.Length) Array.Resize(ref Pins,Math.Min(all.Length,Math.Max(Small,Count*2)));
                     if(Count==Small && slots==null) IndexSlots();
                     slots?.Add(pin,Count);
                     Pins[Count++]=pin;
@@ -121,7 +128,29 @@ namespace DLS.Simulation
             nestedTargets=null;
             canCheckWires=ordered;
             wireOrder=WireOrder.Unknown;
-            wirePending=false;
+            pendingEdit=StableEdit.None;
+        }
+
+        // An order request with no stable edit is a mandatory traversal.
+        // In particular, never downgrade a conflict or root expansion that
+        // occurred earlier in the same (possibly paused) transaction.
+        string PortOrderFallback(bool orderRequested)
+        {
+            if(snapshot) return "snapshot";
+            if(!StablePorts || !StableWires) return "disabled";
+            if(orderRequested && pendingEdit==StableEdit.None) return "pending traversal";
+            if(!noCallbacks || recurrent.Length!=0) return "callbacks or recurrent drivers";
+            if(wireOrder==WireOrder.Unknown && (!canCheckWires ||
+               !(codeCount==root.SubChips.Length+2 ? VerifyWireOrder() : VerifyNestedOrder())))
+                return "unproven order";
+            return null;
+        }
+
+        void KeepPortOrder(bool input)
+        {
+            if(input) inputPorts?.Resize(root.InputPins);
+            else outputPorts?.Resize(root.OutputPins);
+            if(pendingEdit==StableEdit.None) pendingEdit=StableEdit.Interface;
         }
 
         // A single-driver edit at a root port never changes the set
@@ -335,7 +364,7 @@ namespace DLS.Simulation
             // A formerly unique chain can now have another ready child.
             readyChildren?.ForgetEndpoints();
             wireOrder=peerEdges==0 ? WireOrder.Rotate : WireOrder.Branches;
-            wirePending=true;
+            pendingEdit=StableEdit.Dependencies;
             if(adding) current.Mark(at);
             else
             {
@@ -404,7 +433,7 @@ namespace DLS.Simulation
                 current.Mark(producer.Rank);
             }
             current.Mark(consumer.Rank);
-            wirePending=true;
+            pendingEdit=StableEdit.Dependencies;
         }
 
         // A lane group samples all its inputs before publishing any output.
@@ -425,8 +454,11 @@ namespace DLS.Simulation
 
         internal bool TryStableWireTick()
         {
-            if(!wirePending || !StableWires) return false;
-            wirePending=false;
+            if(pendingEdit==StableEdit.None || !StableWires) return false;
+            // A port alone cannot make an ineligible program eligible.
+            // Keep the previous batch choice, including any deferred bind.
+            if(pendingEdit==StableEdit.Dependencies) mixedPending=Mixed==null;
+            pendingEdit=StableEdit.None;
             Tick();
             // Choosing slot zero and swapping it with each successive
             // tail is a left rotation. Keep execution ranks stable until
@@ -447,7 +479,6 @@ namespace DLS.Simulation
             if(rotatingScopes!=null)
             {
                 PermuteNested(children);
-                mixedPending=Mixed==null;
                 return true;
             }
             if(wireOrder==WireOrder.Branches)
@@ -517,7 +548,6 @@ namespace DLS.Simulation
                 for(int i=0;i<length;i++)
                     if(outputs[i].numInputConnections!=0) Stamp(outputs[i]);
             }
-            mixedPending=Mixed==null;
             return true;
         }
 

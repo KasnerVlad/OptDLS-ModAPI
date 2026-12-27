@@ -1088,17 +1088,18 @@ namespace DLS.Simulation
 				Plan?.RefreshConfiguration(cmd.modifyTarget);
 				return;
 			}
-			needsOrderPass = true;
 			bool prepared=IsPrepared(cmd.modifyTarget) && Plan!=null && EventPlan.LocalEnabled;
 			if(cmd.type is SimModifyCommand.ModificationType.AddPin or SimModifyCommand.ModificationType.RemovePin &&
-			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
-			   Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID))
+			   prepared && Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID,needsOrderPass,out bool input))
 			{
-				external=null;
+				// SimpleDLS must still publish the same sibling permutation.
+				needsOrderPass=true;
+				if(input) external=null;
 				cmd.modifyTarget.Template=null;
 				cmd.modifyTarget.Region=null;
 				return;
 			}
+			needsOrderPass = true;
 			if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
 			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
 			   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,
