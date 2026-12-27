@@ -69,12 +69,12 @@ def main():
         check(args.tag, args.extra[0], args.extra[1:])
         return
     if args.mode == "pairs":
-        a, b, first = args.extra
+        a, b, first, *keys = args.extra
         if first not in ("AB", "BA") or a == b:
             parser.error("pairs needs two distinct builds and AB or BA")
         for i in range(7):
             for side in (first if i % 2 == 0 else first[::-1]):
-                check(f"{args.tag}-{i+1}-{side}", {"A": a, "B": b}[side], ["-portBench145", "4097"])
+                check(f"{args.tag}-{i+1}-{side}", {"A": a, "B": b}[side], keys or ["-portBench145", "4097"])
         return
     tests = args.mode == "build"
     destination = ROOT / "Builds" / ("v" + args.version)

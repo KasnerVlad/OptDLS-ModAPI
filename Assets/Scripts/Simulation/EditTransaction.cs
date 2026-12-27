@@ -256,6 +256,7 @@ namespace DLS.Simulation
         {
             internal readonly Dictionary<(SimChip owner,bool exit),(bool now,bool later,long due)> work=new();
             internal readonly Dictionary<SimPin,bool> pending=new();
+            internal (MixedPlan plan,SimPin source,SimPin target) detached;
             internal uint[] external;
             internal bool captured;
             internal bool moved;
@@ -263,6 +264,7 @@ namespace DLS.Simulation
             {
                 work.Clear();
                 pending.Clear();
+                detached=default;
                 external=null;
                 captured=moved=false;
             }

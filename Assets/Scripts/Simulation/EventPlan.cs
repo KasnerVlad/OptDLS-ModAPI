@@ -335,8 +335,7 @@ namespace DLS.Simulation
             if((uint)owner.Entry<SnapshotLimit && SnapshotAt(owner.Entry) is { } op && op.Chip==owner)
             {
                 MarkSnapshot(op.Rank);
-                Mixed=null;
-                mixedPending=true;
+                InvalidateMixed(configuration:true);
             }
             else Refresh();
         }
@@ -610,7 +609,13 @@ namespace DLS.Simulation
 
         void Drain(bool publishing)
         {
-            bool local=LocalLeaves && noCallbacks && !snapshot && (codeCount>64 || hasFeedback);
+            // Resuming a mixed batch marks all ranks. In Snapshot the sorted
+            // routes can only wake later readers before the stage barrier.
+            // Keep the publication pass and independently queued resolvers
+            // on their normal paths.
+            bool local=LocalLeaves && noCallbacks && (codeCount>64 || hasFeedback) &&
+                (!snapshot || !publishing && RecoverSnapshotBatches && Mixed!=null &&
+                 tail==null && ConflictCount==0);
             if(!local) { DrainCore(publishing,false); return; }
             try { DrainCore(publishing,true); }
             finally
@@ -729,6 +734,18 @@ namespace DLS.Simulation
                     }
                     if(snapshot && op.Stage)
                     {
+                        // The value remains observable on its owner. A stage
+                        // with no receivers has no deferred delivery to make.
+                        if(local && op.Write.Length==1)
+                        {
+                            var pin=op.Write[0];
+                            if(pin.ConnectedTargetPins.Length==0)
+                            {
+                                pin.Sent=true;
+                                pin.SentValue=pin.State;
+                                continue;
+                            }
+                        }
                         if(commitCount==buffer.Length) Array.Resize(ref buffer,checked(buffer.Length*2));
                         buffer[commitCount++]=op;
                     }

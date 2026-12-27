@@ -79,6 +79,18 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-verifyBatch145"))
+            {
+                VerifyBatchRecovery145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-batchProbe145") || args.Contains("-batchBench145"))
+            {
+                BatchBench145(args.Contains("-batchProbe145"));
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-verifyPorts145"))
             {
                 VerifyPorts145();

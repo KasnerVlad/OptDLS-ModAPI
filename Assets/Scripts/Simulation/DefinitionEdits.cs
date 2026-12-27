@@ -530,7 +530,7 @@ namespace DLS.Simulation
                 LocalChanges+=removed.Count+sections.Count+RelinkedPorts;
                 SectionsRemoved+=removed.Count;
                 SectionsAdded+=sections.Count;
-                if(removed.Count+sections.Count+RelinkedWires+RelinkedPorts!=0) Mixed=null;
+                if(removed.Count+sections.Count+RelinkedWires+RelinkedPorts!=0) InvalidateMixed();
                 EditFallback=null;
                 return true;
             }

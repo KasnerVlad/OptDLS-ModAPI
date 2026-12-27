@@ -370,7 +370,7 @@ namespace DLS.Simulation
                 Components=Graph.Count;
                 SectionsRemoved++;
                 LocalChanges++;
-                Mixed=null;
+                InvalidateMixed();
                 ResetStableWires();
                 EditFallback=null;
                 return true;
@@ -450,7 +450,7 @@ namespace DLS.Simulation
                     if(!code[i].Boundary) Graph.Replace(code[i].GraphId,Destinations(code[i]));
             PrepareOrderedQueues(count,!rebuildOrder,at,added!=null);
             Components=Graph.Count;
-            if(!keepOrder || Mixed!=null && !Mixed.TrySection(child,added!=null)) Mixed=null;
+            if(!keepOrder || Mixed!=null && !Mixed.TrySection(child,added!=null)) InvalidateMixed();
             if(keepOrder)
             {
                 KeepSectionOrder(at,added!=null);
@@ -583,7 +583,7 @@ namespace DLS.Simulation
                 SectionsRemoved++;
             }
             if(drawTotal!=previousDraws) snapshotAdvance=new PcgAdvance(drawTotal);
-            Mixed=null;
+            InvalidateMixed();
             LocalChanges++;
             EditFallback=null;
             return true;
@@ -639,7 +639,7 @@ namespace DLS.Simulation
                 ResetStableWires();
                 MarkSnapshot(entry.Rank);
                 MarkSnapshot(exit.Rank);
-                Mixed=null;
+                InvalidateMixed(layoutOnly:true);
             }
             LocalChanges++;
             return true;
@@ -896,7 +896,7 @@ namespace DLS.Simulation
             AdjustChoices(input.Resolver,adding ? 1 : -1);
             snapshotAdvance=new PcgAdvance(drawTotal);
             MarkSnapshot(input.Consumer);
-            Mixed=null;
+            InvalidateMixed();
             LocalChanges++;
             EditFallback=null;
             return true;
@@ -933,7 +933,7 @@ namespace DLS.Simulation
                     output.Sent=false;
                     MarkSnapshot(input.Consumer);
                     MarkSnapshot(writer);
-                    Mixed=null;
+                    EditSnapshotBatch(output,input,adding);
                     LocalChanges++;
                     EditFallback=null;
                     return true;
@@ -980,7 +980,7 @@ namespace DLS.Simulation
             RememberWork(producer);
             RememberWork(consumer);
             TrackStableWire(source,target,producer,consumer,adding);
-            if(pendingEdit==StableEdit.None || Mixed!=null && !Mixed.TryWire(source,target,adding)) Mixed=null;
+            if(pendingEdit==StableEdit.None || Mixed!=null && !Mixed.TryWire(source,target,adding)) InvalidateMixed();
             LocalChanges++;
             EditFallback=null;
             return true;

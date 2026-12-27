@@ -1,0 +1,8 @@
+<Project>
+  <!-- Unity regenerates its explicit Compile list when the editor refreshes.
+       Keep Rider's simulation checks in sync between editor refreshes. -->
+  <ItemGroup Condition="'$(_TargetFrameworkDirectories)' == 'non_empty_path_generated_by_unity.rider.package'
+                        and ('$(MSBuildProjectName)' == 'DLS' or '$(MSBuildProjectName)' == 'DLS.Player')">
+    <Compile Include="Assets\Scripts\Simulation\*Checks*.cs" Exclude="@(Compile)" />
+  </ItemGroup>
+</Project>

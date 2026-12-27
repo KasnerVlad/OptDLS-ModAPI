@@ -1,0 +1,211 @@
+--- a/Assets/Scripts/Simulation/MixedPlan.cs
++++ b/Assets/Scripts/Simulation/MixedPlan.cs
+@@ -22,10 +22,23 @@
+         }
+ 
+ #if SIM_TEST || UNITY_EDITOR
+-        internal int MixedBinds,OrderPasses;
++        internal int MixedBinds,OrderPasses,MixedAttempts;
++        internal static bool ProfileBatches;
++        internal long BindTime,RefreshTime,ResetTime;
++        internal string BatchStatus => mixedPending ? "pending" : Mixed!=null ? "bound" :
++            !MixedEnabled ? "disabled" : snapshot && ConflictCount!=0 ? "conflict or unsupported" : "unbound";
+ #endif
+         void BindMixed()
+         {
++#if SIM_TEST || UNITY_EDITOR
++            MixedAttempts++;
++            long start=ProfileBatches ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
++            try { BindMixedCore(); }
++            finally { if(ProfileBatches) BindTime+=System.Diagnostics.Stopwatch.GetTimestamp()-start; }
++        }
++        void BindMixedCore()
++        {
++#endif
+             mixedPending=false;
+             Mixed=null;
+             if(!MixedEnabled || order!=null || OrderedExtension || root.IsBuiltin ||
+@@ -52,13 +65,26 @@
+             Executed+=result.Executed;
+             Links+=result.Links;
+             // The sparse interpreter can resume on the very next single step.
++#if SIM_TEST || UNITY_EDITOR
++            long start=ProfileBatches ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
++#endif
+             calendar.Clear();
+             Refresh();
++#if SIM_TEST || UNITY_EDITOR
++            long refreshed=ProfileBatches ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
++#endif
+             foreach(var op in ActiveCode)
+             {
+                 op.Reusable=false;
+                 foreach(var p in op.Write) p.Sent=false;
+             }
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileBatches)
++            {
++                RefreshTime+=refreshed-start;
++                ResetTime+=System.Diagnostics.Stopwatch.GetTimestamp()-refreshed;
++            }
++#endif
+             return result.Done;
+         }
+     }
+--- a/Assets/Scripts/Simulation/SimulationTests.cs
++++ b/Assets/Scripts/Simulation/SimulationTests.cs
+@@ -79,6 +79,12 @@
+                 Debug.Log("SIM_TEST_OK");
+                 return;
+             }
++            if(args.Contains("-batchProbe145") || args.Contains("-batchBench145"))
++            {
++                BatchBench145(args.Contains("-batchProbe145"));
++                Debug.Log("SIM_TEST_OK");
++                return;
++            }
+             if(args.Contains("-verifyPorts145"))
+             {
+                 VerifyPorts145();
+--- /dev/null
++++ b/Assets/Scripts/Simulation/BatchChecks145.cs
+@@ -0,0 +1,134 @@
++#if SIM_TEST || UNITY_EDITOR
++using System;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using DLS.Description;
++using DLS.Game;
++
++namespace DLS.Simulation
++{
++    public static partial class SimulationTests
++    {
++        // Same workload and timing boundaries in the control and candidate.
++        static void BatchBench145(bool profile)
++        {
++            using var log=new StreamWriter(folder+"/batch145.csv"){AutoFlush=true};
++            log.WriteLine("model,size,run,action,open_us,apply_us,step_us,first_us,total_us,steady_us,p95_us,prepared,applied,stepped,first,plan_kept,mixed_kept,revision,initial_calls,first_done,ticks,requests,calls,burst,attempts,binds,bind_us,refresh_us,reset_us,return_us,hash,pcg,draws,open_bytes,bytes,apply_binds,step_binds,first_binds");
++            Simulator.Native=Simulator.UseTables=false;
++            Simulator.stepsPerClockTransition=4;
++            EventPlan.ProfileBatches=profile;
++            double us=1e6/Stopwatch.Frequency;
++            foreach(var model in new[]{PropagationModel.Snapshot,PropagationModel.SimpleDLS})
++            {
++                Simulator.Model=model;
++                int size=profile || model==PropagationModel.Snapshot ? 4096 : 65;
++                var c=new Circuit();
++                var high=c.Input();
++                var clock=c.Gate("CLOCK");
++                var gate=c.Gate("NAND",clock,high);
++                c.Output(gate);
++                var target=new PinAddress(gate.PinOwnerID,library.GetChipDescription("NAND").InputPins[1].ID);
++                for(int i=2;i<size;i++) c.Gate("NAND",clock,high);
++                var desc=c.Description("batch recovery");
++                var definition=library.Compiler.Compile(desc,false);
++                var actions=profile ? new[]{"control","wire","rebuild","section","conflict","config","off"} :
++                    new[]{"control","wire"};
++                for(int run=profile ? 0 : -2;run<(profile ? 1 : 9);run++)
++                foreach(string action in actions)
++                {
++                    Simulator.Reset(619);
++                    EventPlan.LocalEnabled=true;
++                    EventPlan.MixedEnabled=action!="off";
++                    var audio=new SimAudio();
++                    long memory=GC.GetAllocatedBytesForCurrentThread();
++                    long open=Stopwatch.GetTimestamp();
++                    var root=DefinitionCompiler.Instantiate(definition,-1,null);
++                    root.InputPins[0].State=1;
++                    Simulator.Prepare(root);
++                    double openUs=(Stopwatch.GetTimestamp()-open)*us;
++                    long openBytes=AllocatedSince(memory);
++                    void Step()=>Simulator.RunSimulationStep(root,null,audio);
++                    int Batch(int count)
++                    {
++                        int done=Simulator.RunBatch(root,null,audio,count);
++                        Check(done>0 && done<=Math.Min(count,256),"invalid batch length");
++                        return done;
++                    }
++                    Step();
++                    for(int n=7;n>0;) n-=Batch(n);
++                    var plan=Simulator.Plan;
++                    var mixed=plan.Mixed;
++                    Check(action=="off" || mixed?.Calls>0,"initial mixed batch missing "+model);
++                    string prepared=plan.BatchStatus;
++                    int initial=mixed?.Calls??0;
++                    int attempts=plan.MixedAttempts,binds=plan.MixedBinds;
++                    long cost=plan.BindTime,refresh=plan.RefreshTime,reset=plan.ResetTime;
++                    long revision=Simulator.Revision,frame=Simulator.simulationFrame;
++                    switch(action)
++                    {
++                        case "control": break;
++                        case "section":
++                            Simulator.AddSubChip(root,library.GetChipDescription("NAND"),library,90001,null);
++                            Simulator.RemoveSubChip(root,90001);
++                            break;
++                        case "conflict":
++                            Simulator.AddConnection(root,clock,target);
++                            Simulator.RemoveConnection(root,clock,target);
++                            break;
++                        case "config":
++                            Simulator.Configure(root.GetSubChipFromID(clock.PinOwnerID),Array.Empty<uint>());
++                            break;
++                        default:
++                            EventPlan.LocalEnabled=action!="rebuild";
++                            Simulator.RemoveConnection(root,high,target);
++                            Simulator.AddConnection(root,high,target);
++                            break;
++                    }
++                    memory=GC.GetAllocatedBytesForCurrentThread();
++                    long start=Stopwatch.GetTimestamp();
++                    Simulator.ApplyModifications();
++                    long applied=Stopwatch.GetTimestamp();
++                    string after=plan.BatchStatus;
++                    int onApply=plan.MixedBinds-binds;
++                    Step();
++                    long stepped=Stopwatch.GetTimestamp();
++                    var active=Simulator.Plan;
++                    if(active!=plan) { attempts=binds=0; cost=refresh=reset=0; }
++                    int onStep=active.MixedBinds-binds-onApply;
++                    string eligible=active.BatchStatus;
++                    int first=Batch(256);
++                    long firstEnd=Stopwatch.GetTimestamp();
++                    int onFirst=active.MixedBinds-binds-onApply-onStep;
++                    string path=active.BatchStatus;
++                    int requests=1;
++                    for(int left=1023-first;left>0;requests++) left-=Batch(left);
++                    long end=Stopwatch.GetTimestamp();
++                    long bytes=AllocatedSince(memory);
++                    long ticks=Simulator.simulationFrame-frame;
++                    var packed=active.Mixed;
++                    int calls=(packed?.Calls??0)-(mixed==packed ? initial : 0);
++                    Check(ticks==1024 && Simulator.Revision-revision==(action=="control"?0:1),"batch revision");
++                    ulong hash=Digest(root,1);
++                    long steady=Stopwatch.GetTimestamp();
++                    for(int n=1024;n>0;) n-=Batch(n);
++                    double steadyUs=(Stopwatch.GetTimestamp()-steady)*us;
++                    // Separate single-step control. Do not infer tick p95 from batch averages.
++                    var times=new long[65];
++                    for(int i=0;i<times.Length;i++)
++                    {
++                        long now=Stopwatch.GetTimestamp();
++                        Step();
++                        times[i]=Stopwatch.GetTimestamp()-now;
++                    }
++                    double resume=times[0]*us;
++                    Array.Sort(times,1,64);
++                    if(run<0) continue;
++                    log.WriteLine($"{model},{size},{run},{action},{openUs:F2},{(applied-start)*us:F2},{(stepped-applied)*us:F2},{(firstEnd-stepped)*us:F2},{(end-start)*us:F2},{steadyUs:F2},{times[61]*us:F2},{prepared},{after},{eligible},{path},{plan==active},{packed!=null && mixed==packed},{Simulator.Revision-revision},{initial},{first},{ticks},{requests},{calls},{packed?.BurstExecuted==true},{active.MixedAttempts-attempts},{active.MixedBinds-binds},{(active.BindTime-cost)*us:F2},{(active.RefreshTime-refresh)*us:F2},{(active.ResetTime-reset)*us:F2},{resume:F2},{hash:x16},{Simulator.Pcg},{Simulator.rng.draws},{openBytes},{bytes},{onApply},{onStep},{onFirst}");
++                }
++            }
++            Simulator.Reset();
++        }
++    }
++}
++#endif
+--- /dev/null
++++ b/Assets/Scripts/Simulation/BatchChecks145.cs.meta
+@@ -0,0 +1,2 @@
++fileFormatVersion: 2
++guid: 865d468f8a9e4f79a042dc68da99e5ab

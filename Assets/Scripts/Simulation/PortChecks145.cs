@@ -147,6 +147,8 @@ namespace DLS.Simulation
                     Five();
                     Match(3);
                     binds=plan.MixedBinds-(plan==prior ? binds : 0);
+                    if(mode==2 && !simple && scenario=="isolated")
+                        Check(plan.Mixed==null && binds==0,"free port promoted pure Snapshot plan");
                     if(fast)
                     {
                         Check(ordered==0 && passes==0 && binds==0 && plan.Mixed==mixed && retained(),"port rebound "+scenario);

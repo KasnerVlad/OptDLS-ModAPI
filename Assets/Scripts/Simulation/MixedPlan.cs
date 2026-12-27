@@ -10,8 +10,52 @@ namespace DLS.Simulation
     internal sealed partial class EventPlan
     {
         internal static bool MixedEnabled=true;
+        internal static bool RecoverSnapshotBatches=Array.IndexOf(Environment.GetCommandLineArgs(),"-noBatchRecovery145")<0;
         internal MixedPlan Mixed;
         bool mixedPending;
+
+        // Coalesce invalidations across a transaction and across paused edits.
+        // SimpleDLS resolves structural edits on its order pass. Snapshot
+        // skips that pass, so leave a request for the next eligible batch.
+        void InvalidateMixed(bool configuration=false,bool layoutOnly=false)
+        {
+            if(snapshot && journal!=null) journal.detached=default;
+            // A free port or a single-driver route cannot remove an earlier
+            // refusal. In particular, keep pure Snapshot plans sparse even
+            // when the edit clears the root's compiled template.
+            if(layoutOnly && Mixed==null) return;
+            Mixed=null;
+            if(configuration || snapshot && RecoverSnapshotBatches) mixedPending=true;
+        }
+
+        // Snapshot reads device inputs behind one barrier. Reattaching a
+        // unique driver to the very same stage in this transaction cannot
+        // change its samples or PCG order. Keep both sparse edits, including
+        // their queue marks. Any other invalidation cancels the proof.
+        void EditSnapshotBatch(SimPin source,SimPin target,bool adding)
+        {
+            if(!RecoverSnapshotBatches || journal==null || ConflictCount!=0 ||
+               !SnapshotAt(target.Consumer).Stage)
+            {
+                InvalidateMixed(layoutOnly:true);
+                return;
+            }
+            var saved=journal.detached;
+            if(adding && saved.plan!=null && saved.source==source && saved.target==target)
+            {
+                journal.detached=default;
+                Mixed=saved.plan;
+                mixedPending=false;
+                return;
+            }
+            var previous=Mixed;
+            InvalidateMixed(layoutOnly:true);
+            if(!adding && previous!=null) journal.detached=(previous,source,target);
+        }
+
+        // Snapshot edits can leave holes in the original ranks, and new
+        // stages live in the tail. Binding and resuming must see the same set.
+        IEnumerable<Op> BatchOperations => tail==null ? ActiveCode : SnapshotOperations();
 
         // A sparse edit invalidates the packed layout. Pay for a new one
         // only when a caller actually requests another multi-tick batch.
@@ -22,28 +66,46 @@ namespace DLS.Simulation
         }
 
 #if SIM_TEST || UNITY_EDITOR
-        internal int MixedBinds,OrderPasses;
+        internal int MixedBinds,OrderPasses,MixedAttempts;
+        internal static bool ProfileBatches;
+        internal long BindTime,RefreshTime,ResetTime;
+        string batchRefusal;
+        internal string BatchStatus => mixedPending ? "pending" : Mixed!=null ? "bound" : batchRefusal??"unbound";
 #endif
         void BindMixed()
         {
+#if SIM_TEST || UNITY_EDITOR
+            MixedAttempts++;
+            long start=ProfileBatches ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+            try { batchRefusal=BindMixedCore(); }
+            finally { if(ProfileBatches) BindTime+=System.Diagnostics.Stopwatch.GetTimestamp()-start; }
+#else
+            BindMixedCore();
+#endif
+        }
+
+        string BindMixedCore()
+        {
             mixedPending=false;
             Mixed=null;
-            if(!MixedEnabled || order!=null || OrderedExtension || root.IsBuiltin ||
-               root.SubChips.Length ==0 || root.Template?.Pure==true) return;
+            if(!MixedEnabled) return "disabled";
+            if(order!=null || OrderedExtension) return "ordered";
+            if(root.IsBuiltin || root.SubChips.Length==0 || root.Template?.Pure==true) return "single or pure";
             bool nested=false;
-            foreach(var op in ActiveCode)
+            foreach(var op in BatchOperations)
             {
                 if(op.Resolve!=null) continue;
                 if(op.Boundary) { nested|=op.Chip!=root; continue; }
-                if(!MixedPlan.Eligible(op.Chip)) return;
+                if(!MixedPlan.Eligible(op.Chip)) return "unsupported operation";
             }
             // Conflicting routes across a hierarchical snapshot have multiple
             // resolution phases. Keep those in EventPlan.
-            if(snapshot && nested && ConflictCount!=0) return;
+            if(snapshot && nested && ConflictCount!=0) return "nested snapshot conflict";
             Mixed=new MixedPlan(root,snapshot);
 #if SIM_TEST || UNITY_EDITOR
             MixedBinds++;
 #endif
+            return null;
         }
 
         internal int RunMixed(int limit,ref int stop,long started)
@@ -52,13 +114,35 @@ namespace DLS.Simulation
             Executed+=result.Executed;
             Links+=result.Links;
             // The sparse interpreter can resume on the very next single step.
+#if SIM_TEST || UNITY_EDITOR
+            long start=ProfileBatches ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+#endif
             calendar.Clear();
+            tail?.Timers.Clear();
             Refresh();
-            foreach(var op in ActiveCode)
+#if SIM_TEST || UNITY_EDITOR
+            long refreshed=ProfileBatches ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+#endif
+            // Most batches return to a contiguous schedule. Avoid creating
+            // an iterator at every handoff, including on short UI batches.
+            if(tail==null)
+            {
+                for(int i=0;i<codeCount;i++) ResetDelivery(code[i]);
+            }
+            else foreach(var op in SnapshotOperations()) ResetDelivery(op);
+
+            static void ResetDelivery(Op op)
             {
                 op.Reusable=false;
                 foreach(var p in op.Write) p.Sent=false;
             }
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileBatches)
+            {
+                RefreshTime+=refreshed-start;
+                ResetTime+=System.Diagnostics.Stopwatch.GetTimestamp()-refreshed;
+            }
+#endif
             return result.Done;
         }
     }

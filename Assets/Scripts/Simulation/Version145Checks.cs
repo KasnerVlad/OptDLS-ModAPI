@@ -2470,6 +2470,7 @@ namespace DLS.Simulation
                     }
                 }
                 VerifyMixedWireUpdates145();
+                if(EventPlan.RecoverSnapshotBatches) VerifyBatchRecovery145();
                 VerifyMixedSections145();
                 VerifyNestedBranches145();
                 VerifyQueueGrowth145();
@@ -5260,6 +5261,12 @@ namespace DLS.Simulation
                         for(int window=0;window<hashes.Length;window++)
                         {
                             external=(uint)(window/2&1);
+                            if(window==5 && EventPlan.RecoverSnapshotBatches && contract=="observed" && model==PropagationModel.Snapshot && path!="reference")
+                            {
+                                Simulator.AddPin(root,9201,false,1);
+                                Simulator.RemovePin(root,9201);
+                                Simulator.ApplyModifications();
+                            }
                             root.InputPins[0].State=(uint)(window/4&1);
                             int left=23;
                             while(left>0)
