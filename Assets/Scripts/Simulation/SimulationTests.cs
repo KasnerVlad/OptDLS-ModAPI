@@ -79,6 +79,13 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-verifyActive145"))
+            {
+                VerifyFeedback145();
+                VerifyActive145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-verifyBatch145"))
             {
                 VerifyBatchRecovery145();

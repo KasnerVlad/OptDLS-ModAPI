@@ -17,7 +17,7 @@ namespace DLS.Simulation
             internal SimPin[] Read, Write;
             internal bool Stage, Boundary, ExitBoundary, DrawBefore, Pending, Retired;
             internal int Rank, TimerId, Degree, Level, GraphId;
-            internal int BitTable=-1,GroupEnd,FeedbackEnd;
+            internal int BitTable=-1,GroupEnd,FeedbackEnd,FeedbackIndex;
             internal Region Region;
             internal LogicBlock Native;
             internal SimPin Resolve;
@@ -690,7 +690,7 @@ namespace DLS.Simulation
                     {
                         if(local && op.FeedbackEnd!=0)
                         {
-                            int additional=RunFeedback(op)-1;
+                            int additional=(feedback==null ? RunFeedback(op) : RunBoundFeedback(op))-1;
                             Executed+=additional;
                             if(full) bit+=additional;
                             continue;
@@ -841,6 +841,7 @@ namespace DLS.Simulation
         {
             if(c.SlotView)
             {
+                c.Region?.FlushBit();
                 if(!c.Closed || c.ClosedInputs!=null) c.Template.Slots.Execute(c,true);
                 return;
             }
@@ -866,6 +867,7 @@ namespace DLS.Simulation
         }
         public void Dispose()
         {
+            FlushFeedback();
             DetachSignals();
             readyChildren?.Dispose();
             nestedReady?.Dispose();

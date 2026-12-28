@@ -358,6 +358,9 @@ namespace DLS.Simulation
 
         static void VerifyFeedback145()
         {
+            bool bound=EventPlan.BoundFeedback;
+            using var states=new StreamWriter(folder+"/active145.csv"){AutoFlush=true};
+            states.WriteLine("kind,size,mode,ticks,bound_steps,state");
             using var log=new StreamWriter(folder+"/feedback145.csv"){AutoFlush=true};
             log.WriteLine("size,compiled,ticks,calls,steps,hash,kind");
             bool before=EventPlan.FeedbackPrograms, previousTables=EventPlan.FeedbackTables;
@@ -382,8 +385,10 @@ namespace DLS.Simulation
                     }
                     var desc=c.Description("feedback program "+kind+n);
                     var expected=new ulong[811];
-                    foreach(bool compile in new[]{false,true})
+                    foreach(string mode in new[]{"plain","previous","bound"})
                     {
+                        bool compile=mode!="plain";
+                        EventPlan.BoundFeedback=mode=="bound";
                         EventPlan.FeedbackPrograms=compile;
                         Simulator.Reset(9);
                         var root=Simulator.BuildSimChip(desc,library);
@@ -396,12 +401,15 @@ namespace DLS.Simulation
                             Simulator.ApplyModifications();
                             Simulator.RunSimulationStep(root,null,audio);
                             if(kind=="AND" && t%13==0) Simulator.RestoreViews();
-                            ulong digest=Digest(root,31)^Simulator.Pcg;
+                            ulong digest=Simulator.Plan.ActiveDigest(Digest(root,31)^Simulator.Pcg);
                             if(!compile) expected[t]=digest;
                             else Check(expected[t]==digest,$"feedback {n} tick {t}");
                         }
                         var p=Simulator.Plan;
-                        log.WriteLine($"{n},{compile},{expected.Length},{p.TransitionCalls},{p.TransitionSteps},{expected[^1]:x16},{kind}");
+                        states.WriteLine($"{kind},{n},{mode},{expected.Length},{p.BoundSteps},{expected[^1]:x16}");
+                        if(mode!="previous")
+                            log.WriteLine($"{n},{compile},{expected.Length},{p.TransitionCalls},{p.TransitionSteps},{Digest(root,31)^Simulator.Pcg:x16},{kind}");
+                        Check((p.BoundSteps>0)==EventPlan.BoundFeedback,"missing bound path "+kind+n);
                         Check((p.TransitionSteps>0)==compile,"feedback coverage "+kind+n);
                     }
                 }
@@ -409,6 +417,7 @@ namespace DLS.Simulation
             finally
             {
                 EventPlan.FeedbackPrograms=before;
+                EventPlan.BoundFeedback=bound;
                 EventPlan.FeedbackTables=previousTables;
                 Simulator.Model=oldModel;
                 Simulator.Reset();
@@ -5396,6 +5405,7 @@ namespace DLS.Simulation
             try
             {
                 VerifyFeedback145();
+                VerifyActive145();
                 VerifyLayout145();
                 VerifyImages145();
                 VerifyMixedImages145();

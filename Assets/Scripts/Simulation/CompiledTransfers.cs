@@ -22,6 +22,7 @@ namespace DLS.Simulation
         // skips the corresponding boundary. Rank checks forbid crossing ticks.
         void CompileTransfers(bool ordered=false)
         {
+            feedback=null;
             bool safe=!snapshot && noCallbacks && order==null;
             shortcuts=safe && ShortRoutes;
             int forks=0;
@@ -183,6 +184,42 @@ namespace DLS.Simulation
         internal long TransitionSteps, TransitionCalls;
         bool hasFeedback;
         internal static bool FeedbackTables=Array.IndexOf(Environment.GetCommandLineArgs(),"-primitiveTransitions")<0;
+        internal static bool BoundFeedback=Array.IndexOf(Environment.GetCommandLineArgs(),"-noBoundFeedback")<0;
+        FeedbackBit[] feedback;
+
+        void FlushFeedback()
+        {
+            if(feedback==null) return;
+            foreach(var region in regions) region.FlushBit();
+        }
+
+        // Immutable bindings for this schedule. Pin values and LUT samples
+        // remain in their original instance, including on entry mid-run.
+        readonly struct FeedbackBit
+        {
+            internal readonly SimPin A,B,Output;
+            internal readonly SimPin[] Targets;
+            internal readonly Region.BitSample Sample;
+            internal readonly int Function,Parent,Source;
+
+            internal FeedbackBit(Op op)
+            {
+                A=op.Read[0];
+                B=op.Read.Length==2 ? op.Read[1] : null;
+                Output=op.Write[0];
+                Targets=Output.ConnectedTargetPins;
+                Sample=op.Region?.BindBit();
+                Function=op.BitTable;
+                Parent=Source=0;
+                if(Sample!=null && op.Chip.Closed)
+                {
+                    var def=op.Chip.Template;
+                    var address=def.Ports[def.OutputDrivers[0]];
+                    Parent=address[0];
+                    Source=address[1];
+                }
+            }
+        }
 
         // Compile consecutive operations of one SCC, within one queue leaf.
         // Keep the exclusive end on each participating op so a sparse wake can
@@ -191,6 +228,7 @@ namespace DLS.Simulation
         {
             bool Eligible(Op op) => op.BitTable>=0 && !op.Write[0].DrivesConflict &&
                 (FeedbackTables || op.Region==null && op.Read.Length==2);
+            int count=0;
             for(int first=0;first<codeCount;)
             {
                 var head=code[first];
@@ -201,10 +239,81 @@ namespace DLS.Simulation
                 if(end-first>1)
                 {
                     hasFeedback=true;
+                    count+=end-first;
                     for(int rank=first;rank<end;rank++) code[rank].FeedbackEnd=end;
                 }
                 first=end;
             }
+            if(!BoundFeedback || count==0) return;
+            feedback=new FeedbackBit[count];
+            int slot=0;
+            for(int i=0;i<codeCount;i++)
+            {
+                var op=code[i];
+                if(op.FeedbackEnd==0) continue;
+                op.FeedbackIndex=slot;
+                feedback[slot++]=new FeedbackBit(op);
+            }
+        }
+
+        int RunBoundFeedback(Op op)
+        {
+            int end=op.FeedbackEnd,rank=op.Rank,steps=0;
+            int offset=op.FeedbackIndex-rank;
+            TransitionCalls++;
+            while(true)
+            {
+                ref readonly var bit=ref feedback[offset+rank];
+                uint a=bit.A.State,b=bit.B==null ? 0 : bit.B.State;
+                uint value=(uint)(bit.Function>>(int)((a&1)|((b&1)<<1)))&1;
+                var output=bit.Output;
+                var sample=bit.Sample;
+                if(sample!=null)
+                {
+                    long now=Simulator.simulationFrame;
+                    if(sample.First<0) sample.First=now;
+                    sample.Last=now;
+                    sample.A=a;
+                    sample.B=b;
+                    if(sample.Closed)
+                    {
+                        output.latestSourceParentChipID=bit.Parent;
+                        output.latestSourceID=bit.Source;
+                    }
+                }
+                output.State=value;
+                steps++;
+                if(!output.Sent || value!=output.SentValue)
+                {
+                    output.Sent=true;
+                    output.SentValue=value;
+                    Links+=bit.Targets.Length;
+                    foreach(var target in bit.Targets)
+                    {
+                        if(target.Driver!=null)
+                        {
+                            target.State=value;
+                            Mark(target.Consumer,rank,false);
+                            continue;
+                        }
+                        uint before=target.State;
+                        target.Copy(output);
+                        if(before==value) continue;
+                        if(shortcuts && target.Through && rank<target.Consumer && target.Sent) ForwardThrough(target);
+                        else Mark(target.Consumer,rank,false);
+                    }
+                }
+                if(ready==0) break;
+                rank=(activeChunk<<6)+Tree64.FirstBit(ready);
+                if(rank>=end) break;
+                ready&=ready-1;
+            }
+            TransitionSteps+=steps;
+#if SIM_TEST || UNITY_EDITOR
+            BoundSteps+=steps;
+#endif
+            BitSteps+=steps;
+            return steps;
         }
 
         int RunFeedback(Op op)

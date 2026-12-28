@@ -305,7 +305,11 @@ namespace DLS.Simulation
         internal void Execute(SimChip node,bool project)
         {
             var values=node.SlotValues ??= new uint[size];
-            if(node.Closed) node.ClosedInputs.AsSpan().CopyTo(values);
+            if(node.Closed)
+            {
+                node.Region?.FlushBit();
+                node.ClosedInputs.AsSpan().CopyTo(values);
+            }
             else for(int i=0;i<node.InputPins.Length;i++) values[i]=node.InputPins[i].State;
             Run(values);
             if(!project)
@@ -635,6 +639,7 @@ namespace DLS.Simulation
         internal static void Expand(SimChip c)
         {
             if(!c.Closed) return;
+            c.Region?.FlushBit(expanding:true);
             var def=c.Template;
             if(c.SlotView) Materialize(c);
             else

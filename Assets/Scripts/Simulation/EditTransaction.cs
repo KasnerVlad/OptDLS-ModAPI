@@ -273,6 +273,10 @@ namespace DLS.Simulation
         EditSchedule journal;
         internal void BeginScheduleEdit(EditSchedule target)
         {
+            // Even a stable-order wire edit may replace the target array.
+            // Use the live-pin executor until the next ordered compilation.
+            FlushFeedback();
+            feedback=null;
             journal=target;
             journal.external=external;
         }

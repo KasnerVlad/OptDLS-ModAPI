@@ -59,8 +59,24 @@ namespace DLS.Simulation
             for(int i=0;i<visible.Length;i++) values[pos][i]=data==null ? chip.OutputPins[i].State : data[i];
         }
 
+#if SIM_TEST || UNITY_EDITOR
+        internal ulong SampleDigest(ulong h)
+        {
+            FlushBit();
+            h=(h^(ulong)start)*1099511628211UL;
+            h=(h^(ulong)cursor)*1099511628211UL;
+            h=(h^(ulong)lastChange)*1099511628211UL;
+            if(immediate!=null)
+                foreach(uint x in immediate) h=(h^x)*1099511628211UL;
+            if(chip.ClosedInputs!=null)
+                foreach(uint x in chip.ClosedInputs) h=(h^x)*1099511628211UL;
+            return h;
+        }
+#endif
+
         internal object Checkpoint()
         {
+            FlushBit();
             // Keep the existing journal schema, including the two unused slots.
             if(!Snapshot) return new { delay,start,first,count,due=new long[2],
                 values=new[]{new uint[chip.OutputPins.Length],new uint[chip.OutputPins.Length]},
@@ -70,6 +86,7 @@ namespace DLS.Simulation
 
         internal void Load(Newtonsoft.Json.Linq.JObject data)
         {
+            FlushBit();
             if ((int)data["delay"]!=delay) throw new System.IO.InvalidDataException("Region timing changed");
             start=(long)data["start"];
             first=(int)data["first"];
@@ -96,6 +113,7 @@ namespace DLS.Simulation
 
         internal void Invalidate()
         {
+            FlushBit();
             start=restored=cursor=-1;
             first=count=0;
             if(pending!=null)
@@ -135,11 +153,41 @@ namespace DLS.Simulation
             return next;
         }
 
-        // EventPlan has proved a one-bit, zero-history SimpleDLS function.
-        // Save its actual operands for later inspection, even on a feedback
-        // path where the live pins may already contain next tick's values.
+        // A zero-delay LUT needs only its first tick and last actual sample.
+        // Keep these together while executing the program. Live inputs may
+        // already hold next tick's values by the time a view is requested.
+        internal sealed class BitSample
+        {
+            internal long First=-1,Last;
+            internal uint A,B;
+            internal bool Closed;
+        }
+
+        BitSample sample;
+        internal BitSample BindBit() => sample ??= new BitSample {Closed=chip.Closed};
+
+        internal void FlushBit(bool expanding=false)
+        {
+            if(sample==null) return;
+            if(expanding) sample.Closed=false;
+            if(sample.First<0) return;
+            if(start<0) start=sample.First;
+            cursor=0;
+            lastChange=sample.Last;
+            immediate[0]=sample.A;
+            if(immediate.Length==2) immediate[1]=sample.B;
+            if(chip.Closed)
+            {
+                var saved=chip.ClosedInputs ??= new uint[immediate.Length];
+                saved[0]=sample.A;
+                if(immediate.Length==2) saved[1]=sample.B;
+            }
+            sample.First=-1;
+        }
+
         internal void CommitBit(uint result)
         {
+            if(sample!=null) FlushBit();
             long now=Simulator.simulationFrame;
             if(start<0) start=now;
             cursor=0;
@@ -162,6 +210,7 @@ namespace DLS.Simulation
 
         internal long Evaluate()
         {
+            if(sample!=null) FlushBit();
             long now=Simulator.simulationFrame;
             bool changed=start<0;
             if(!Snapshot)
@@ -237,6 +286,7 @@ namespace DLS.Simulation
 
         internal void Restore()
         {
+            FlushBit();
             if(chip.SlotView)
             {
                 if(chip.SubChips.Length!=0 && chip.ClosedInputs!=null) chip.Template.Slots.Execute(chip,true);
