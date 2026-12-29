@@ -1,0 +1,2 @@
+tag	h	ops	tps	ops_s	p95_ms	p95_tick_us	fps	intervals	no_commit	no_publish	no_tick	wall	singles	ticks	batch	step	first	p95	feedback	calls	transitions	bits	executed	links	bypass	quiet	marks	duplicates	next	boundaries	leafEnds	laterReady	tableEnds	observations
+Replay-Held	250	0	1704967.544725				116.044346	106		2.830189	0.0	9196656	0	1568000	6797352	0	0	-1	0	0	0	0	3136000	0	0	0	0	0	0	0	0	0	0	107

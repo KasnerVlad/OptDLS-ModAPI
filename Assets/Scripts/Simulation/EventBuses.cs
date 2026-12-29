@@ -32,6 +32,10 @@ namespace DLS.Simulation
     {
         internal static bool EventBuses=true, Advance=Array.IndexOf(Environment.GetCommandLineArgs(),"-serialPcg")<0, Quiet=true;
         internal static bool ElideBusCopies=Array.IndexOf(Environment.GetCommandLineArgs(),"-retainBusCopies")<0;
+        internal static bool HeldBuses=Array.IndexOf(Environment.GetCommandLineArgs(),"-noHeldBuses")<0;
+#if SIM_TEST || UNITY_EDITOR
+        internal long HeldBusTicks;
+#endif
         internal long SkippedLinks, QuietTicks, SkippedChoices;
         sealed class Bus
         {
@@ -209,6 +213,27 @@ namespace DLS.Simulation
             if(producer==last.Rank || IsReady(last.Rank)) return;
             last.DeliveryOnly=true;
             WakeCurrent(last.Rank);
+        }
+
+        // Only within a batch, after a normal step sampled all external inputs.
+        // BindBuses excludes Snapshot, callbacks, interleaved reads and dynamic
+        // order. An empty active set excludes dirty, random and replay wakes.
+        internal bool CanHoldBuses => compiledBuses && indexed && activeCount==0 &&
+            current.Empty && next.Empty && required.Length==0 && calendar.Count==0 &&
+            keys.Length==0 && clocks.Length==0 && noCallbacks && order==null &&
+            HeldBuses && Quiet && InputEvents && Advance;
+
+        internal void HeldBusTick(uint seed,long frame)
+        {
+            decisionSeed=seed;
+            Simulator.Pcg=prefix[decisions.Length].Apply(seed);
+            foreach(var pin in stamps) pin.lastUpdatedFrameIndex=frame;
+            SkippedLinks+=driverCount;
+            ReusedResolutions+=buses.Length;
+            QuietTicks++;
+#if SIM_TEST || UNITY_EDITOR
+            HeldBusTicks++;
+#endif
         }
 
         void PrepareBuses()

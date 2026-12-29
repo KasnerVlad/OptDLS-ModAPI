@@ -5432,6 +5432,7 @@ namespace DLS.Simulation
                 VerifyTransfers145();
                 VerifyRoutes145();
                 VerifyBusEdit145();
+                VerifyHeld145();
                 foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
                 foreach(bool serial in new[]{false,true})
                 foreach(var bits in new[]{PinBitCount.Bit1,PinBitCount.Bit4,PinBitCount.Bit8})

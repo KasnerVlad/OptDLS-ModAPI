@@ -199,6 +199,25 @@ namespace DLS.Simulation
 				// exactly 'done', including in deterministic mode.
 				if (System.Threading.Volatile.Read(ref synchronousRequests) != 0 ||
 					BatchTimeExpired(start)) break;
+				if (done == 1 && count > 1 && inputs == null && !ForceFull && !DenseReference &&
+					Plan.CanHoldBuses && audio.Idle && simulationFrame < long.MaxValue)
+				{
+					// The first step latched inputs and cleared audio. Like RunTicks,
+					// update the idle audio clock on return. Keep a yield point and
+					// the full public RNG and pin state at each logical tick.
+					int limit = (int)Math.Min(Math.Min(count-1,255),long.MaxValue-simulationFrame);
+					for (int i=0; i<limit; i++)
+					{
+						InitialPcg = (uint)rng.Next();
+						canDynamicReorderThisFrame = simulationFrame % 100 == 0;
+						Plan.HeldBusTick(InitialPcg, ++simulationFrame);
+						done++;
+						if (System.Threading.Volatile.Read(ref synchronousRequests) != 0 ||
+							BatchTimeExpired(start)) break;
+					}
+					UpdateAudioState();
+					break;
+				}
 			}
 			return done;
 		}

@@ -1,0 +1,2 @@
+tag	h	ops	tps	ops_s	p95_ms	p95_tick_us	fps	intervals	no_commit	no_publish	no_tick	wall	singles	ticks	batch	step	first	p95	feedback	calls	transitions	bits	executed	links	bypass	quiet	marks	duplicates	next	boundaries	leafEnds	laterReady	tableEnds	observations	buses	prepare	prepareCalls	active	random	close	closeCalls	skipped	visits	deliveries
+Probe-Held	250	0	3787745.194902			0.2	118.422728	48		0.0	0.0	4139666	0	1568000	3288177	2551052	13174	2	0	0	0	0	0	0	0	1568000	0	0	0	0	0	0	0	49	21	519730	1568000	0	0	0	0	254016000	0	0
