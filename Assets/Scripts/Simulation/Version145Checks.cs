@@ -5430,6 +5430,7 @@ namespace DLS.Simulation
                 VerifyLeaves145();
                 VerifyQueue145();
                 VerifyTransfers145();
+                VerifyRoutes145();
                 VerifyBusEdit145();
                 foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
                 foreach(bool serial in new[]{false,true})

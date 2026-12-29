@@ -1,0 +1,2 @@
+tag	h	ops	tps	ops_s	p95_ms	p95_tick_us	fps	intervals	no_commit	no_publish	no_tick	wall	singles	ticks	batch	step	first	p95	feedback	calls	transitions	bits	executed	links	bypass	quiet	marks	duplicates	next	boundaries	leafEnds	laterReady	tableEnds	observations
+ProofData-Short	16	224	36354.752129	81.149	17.1416	257.2	118.333277	326	31.595092	0.920245	0.0	27603544	0	100352	24467414	24408914	22491468	2572	0	10214186	22347759	25321209	25582291	41995401	25944877	0	0	0	0	0	0	0	0	327

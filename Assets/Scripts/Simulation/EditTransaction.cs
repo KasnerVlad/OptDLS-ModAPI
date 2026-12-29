@@ -277,6 +277,7 @@ namespace DLS.Simulation
             // Use the live-pin executor until the next ordered compilation.
             FlushFeedback();
             feedback=null;
+            routes=null;
             journal=target;
             journal.external=external;
         }

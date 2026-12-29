@@ -7,6 +7,7 @@ namespace DLS.Simulation
 		public readonly int ID;
 		public readonly SimChip parentChip;
 		public readonly bool isInput;
+		internal bool Sent, DrivesConflict, Through;
 		// ABI 1 uses ldfld/stfld/ldflda. ABI 2 binaries call get_State().
 		// Both entry points refer to the very same writable storage.
 		public const int StateAbi = 3;
@@ -35,14 +36,16 @@ namespace DLS.Simulation
 		public int numInputsReceivedThisFrame;
 
 		internal int Consumer, Resolver, BusIndex;
+		// Positive path index, -1 for interiors, or ~rank for a bit subscriber.
+		internal int RouteSlot;
 		internal SimPin SnapshotSource;
-		internal bool Sent, DrivesConflict, Through;
 		internal uint SentValue;
 		public readonly int Width;
 		internal void Reset(bool keep)
 		{
 			Detach();
 			Through=false;
+			RouteSlot=0;
 			if (!keep) PinState.SetAllDisconnected(ref State);
 			latestSourceID = latestSourceParentChipID = -1;
 			lastUpdatedFrameIndex = -1;
@@ -61,6 +64,7 @@ namespace DLS.Simulation
 			PinState.SetAllDisconnected(ref State);
 		}
 
+		[System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
 		internal void Copy(SimPin source)
 		{
 			State = source.State;

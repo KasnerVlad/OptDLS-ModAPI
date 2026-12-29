@@ -1,5 +1,4 @@
 """Matched benchmark builds. Only instrument isolated project copies."""
-import csv
 import os
 from pathlib import Path
 import shutil
@@ -56,6 +55,27 @@ def build(tag,side,mode='speed'):
             if(args.Contains("-verifyActive145"))''')
     if mode=='profile':
         shutil.copyfile(HERE/'Trace.cs',src/'RouteTrace.cs')
+        if side=='B':
+            patch('CompiledTransfers','BranchCopies+=targets.Length;',
+                  'TraceCopies+=targets.Length; BranchCopies+=targets.Length;')
+            patch('CompiledTransfers','WakeCurrent(target);','TraceMark(target,false); WakeCurrent(target);')
+            patch('CompiledTransfers','void NotifySubscriber(int rank)\n        {',
+                  'void NotifySubscriber(int rank)\n        {\n            TraceMark(rank,false); TraceSubscribers++;')
+            patch('CompiledTransfers','pin.latestSourceID=hop.Source;', '''TraceCopies++;
+                TraceEdges++;
+                pin.latestSourceID=hop.Source;''')
+            patch('CompiledTransfers','if(exitScheduled) return null;',
+                  'if(exitScheduled) { TraceSaved++; return null; }')
+            patch('RouteTrace','// map size','''if(routes!=null)
+            {
+                mapBytes=32+8*routes.Length;
+                foreach(var path in routes)
+                {
+                    if(path==null) break;
+                    paths++;
+                    mapBytes+=32+16*path.Length;
+                }
+            }''')
         patch('RouteBench','// profile begin','p.StartRoutes();')
         patch('RouteBench','// profile end','p.EndRoutes(folder,timed);')
         patch('CompiledTransfers','void ForwardThrough(SimPin port)','''void ForwardThrough(SimPin port)
@@ -72,6 +92,46 @@ def build(tag,side,mode='speed'):
                     if(op.Boundary) TraceBoundary++;
                     if(op.DeliveryOnly)''')
         patch('SimPin','internal void Copy(SimPin source)\n\t\t{','internal void Copy(SimPin source)\n\t\t{\n            EventPlan.TraceCopies++;')
+    elif mode=='masks':
+        shutil.copyfile(HERE/'Masks.cs',src/'RouteMasks.cs')
+        patch('RouteBench','Simulator.Reset();', '''using(var edits=new StreamWriter(folder+"/edits.csv"))
+            {
+                edits.WriteLine("trial,apply,first,hash,pcg");
+                for(int i=0;i<34;i++)
+                {
+                    Simulator.Reset(41);
+                    root=Simulator.BuildSimChip(desc,lib);
+                    Simulator.Prepare(root);
+                    root.InputPins[1].State=1;
+                    Run(4,false);
+                    var owner=root;
+                    for(int j=0;j<4;j++) owner=owner.GetSubChipFromID(901);
+                    var child=owner.GetSubChipFromID(901);
+                    var link=new PinAddress(901,child.InputPins[0].ID);
+                    var a=new PinAddress(owner.InputPins[0].ID,0);
+                    var b=new PinAddress(owner.InputPins[1].ID,0);
+                    long startEdit=Stopwatch.GetTimestamp();
+                    Simulator.RemoveConnection(owner,a,link);
+                    Simulator.AddConnection(owner,b,link);
+                    Simulator.ApplyModifications();
+                    long applied=Stopwatch.GetTimestamp();
+                    Simulator.RunSimulationStep(root,null,audio);
+                    long endEdit=Stopwatch.GetTimestamp();
+                    Check(child.InputPins[0].latestSourceID==b.PinOwnerID && child.InputPins[0].State==1,"edit");
+                    edits.WriteLine($"{i},{applied-startEdit},{endEdit-applied},{Digest(root,31):x16},{Simulator.Pcg}");
+                }
+            }
+            Simulator.Reset();''')
+        if side=='B':
+            patch('CompiledTransfers','WakeCurrent(target);','InputRequest(target,false); WakeCurrent(target);')
+            patch('CompiledTransfers','void NotifySubscriber(int rank)\n        {',
+                  'void NotifySubscriber(int rank)\n        {\n            InputRequest(rank,false);')
+        patch('RouteBench','// profile begin','p.BeginMasks(timed);')
+        patch('RouteBench','// profile end','p.SaveMasks(folder);')
+        patch('EventPlan','if(defer) next.Mark(target);','''InputRequest(target,defer);
+            if(defer) next.Mark(target);''')
+        patch('EventPlan','ready=current.TakeChunk(chunk);','''ready=current.TakeChunk(chunk);
+                    InputMask(chunk,ready);''')
     elif mode!='speed':
         raise ValueError(mode)
     run.manifest(out/'instrumented.sha256',project,names)

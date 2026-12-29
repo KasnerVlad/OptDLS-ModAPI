@@ -609,6 +609,7 @@ namespace DLS.Simulation
 
         void Drain(bool publishing)
         {
+            exitScheduled=false;
             // Resuming a mixed batch marks all ranks. In Snapshot the sorted
             // routes can only wake later readers before the stage barrier.
             // Keep the publication pass and independently queued resolvers
@@ -868,6 +869,7 @@ namespace DLS.Simulation
         public void Dispose()
         {
             FlushFeedback();
+            routes=null;
             DetachSignals();
             readyChildren?.Dispose();
             nestedReady?.Dispose();

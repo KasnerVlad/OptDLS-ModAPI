@@ -23,6 +23,7 @@ namespace DLS.Simulation
         void CompileTransfers(bool ordered=false)
         {
             feedback=null;
+            routes=null;
             bool safe=!snapshot && noCallbacks && order==null;
             shortcuts=safe && ShortRoutes;
             int forks=0;
@@ -36,6 +37,7 @@ namespace DLS.Simulation
                     foreach(var port in op.Write)
                     {
                         port.Through=false;
+                        port.RouteSlot=0;
                         var targets=port.ConnectedTargetPins;
                         if(!shortcuts || op.Chip==root || port.numInputConnections!=1 ||
                            targets.Length==0 || (!FanoutRoutes && targets.Length>1) || port.DrivesConflict) continue;
@@ -47,7 +49,11 @@ namespace DLS.Simulation
                     }
                     continue;
                 }
-                if(shortcuts) foreach(var pin in op.Read) pin.Through=false;
+                if(shortcuts) foreach(var pin in op.Read)
+                {
+                    pin.Through=false;
+                    pin.RouteSlot=0;
+                }
                 if(!safe || !BitPrograms || op.RequiresTick || op.Native!=null ||
                    op.Write.Length!=1 || op.Write[0].Width!=1 || op.Read.Length is <1 or >2 ||
                    op.Read[0].Width!=1 || (op.Read.Length==2 && op.Read[1].Width!=1)) continue;
@@ -62,8 +68,10 @@ namespace DLS.Simulation
             }
             if(forks>0 && (forkStack==null || forkStack.Length<forks)) forkStack=new SimPin[forks];
             hasFeedback=false;
+            if(ordered && shortcuts && CompiledRoutes) CompileRoutes();
             if(!safe || !BitPrograms || !LocalLeaves) return;
             if(ordered && ArrangeBits && codeCount>64) ArrangeIndependentBits();
+            if(routes!=null) BindSubscribers();
             if(ordered && Graph!=null && FeedbackPrograms) CompileFeedback();
             if(codeCount<=64) return;
             if(!LaneGroups) return;
@@ -140,38 +148,172 @@ namespace DLS.Simulation
             }
         }
 
+        internal static bool CompiledRoutes=Array.IndexOf(Environment.GetCommandLineArgs(),"-noCompiledRoutes")<0;
+
+        // Through already proves one driver, equal widths and strictly
+        // increasing ranks. Split at forks: the existing stack determines
+        // when each branch starts, including when a sibling is unchanged.
+        readonly struct Hop
+        {
+            internal readonly SimPin Target;
+            internal readonly int Parent,Source;
+            internal Hop(SimPin from)
+            {
+                Target=from.ConnectedTargetPins[0];
+                Parent=from.parentChip.ID;
+                Source=from.ID;
+            }
+        }
+
+        Hop[][] routes;
+        bool exitScheduled;
+        void CompileRoutes()
+        {
+            int count=0;
+            for(int i=0;i<codeCount;i++)
+            {
+                var op=code[i];
+                if(!op.Boundary) continue;
+                foreach(var head in op.Write)
+                {
+                    if(!head.Through || head.RouteSlot!=0 || head.ConnectedTargetPins.Length!=1) continue;
+                    int length=1;
+                    var pin=head.ConnectedTargetPins[0];
+                    while(pin.Through && pin.ConnectedTargetPins.Length==1)
+                    {
+                        pin.RouteSlot=-1;
+                        length++;
+                        pin=pin.ConnectedTargetPins[0];
+                    }
+                    // A single wire or a pair needs no side table.
+                    if(length<3) continue;
+                    if(routes==null) routes=new Hop[8][];
+                    if(count==routes.Length) Array.Resize(ref routes,checked(count*2));
+                    var path=routes[count]=new Hop[length];
+                    head.RouteSlot=++count;
+                    pin=head;
+                    for(int j=0;j<length;j++)
+                    {
+                        path[j]=new Hop(pin);
+                        pin=path[j].Target;
+                    }
+                }
+            }
+        }
+
+        // Bind after the last permutation. These receivers cannot be in
+        // recurrent or close a bus: neither path can set DeliveryOnly.
+        // A single driver means a changed input only needs its queue bit.
+        void BindSubscribers()
+        {
+            for(int i=1;i<codeCount;i++)
+            {
+                var op=code[i];
+                if(op.BitTable<0 || op.Write[0].DrivesConflict) continue;
+                foreach(var pin in op.Read)
+                    if(pin.numInputConnections==1 && pin.Consumer==i) pin.RouteSlot=~i;
+            }
+        }
+
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        void NotifySubscriber(int rank)
+        {
+            if((rank>>6)==activeChunk) ready|=1UL<<rank;
+            else current.Mark(rank);
+        }
+
+        // The last port can be a fork. Publish every intermediate pin in
+        // wire order, even for a visible chip. A cold port must still wake
+        // its boundary, and an equal value must still update its author.
+        SimPin SendRoute(SimPin head,Hop[] path)
+        {
+            uint value=head.State;
+            int rank=head.Consumer;
+            head.SentValue=value;
+            for(int i=0;i<path.Length;i++)
+            {
+                ref readonly var hop=ref path[i];
+                var pin=hop.Target;
+                uint prior=pin.State;
+                pin.State=value;
+                pin.latestSourceID=hop.Source;
+                pin.latestSourceParentChipID=hop.Parent;
+                if(prior==value || !pin.Sent || i==path.Length-1)
+                {
+                    Bypassed+=i+1;
+                    Links+=i+1;
+                    if(prior==value) return null;
+                    if(pin.Through && pin.Sent) return pin;
+                    // Only an increasing route can enter here. The root's
+                    // exit runs after every producer, at most once per drain.
+                    if(pin.Consumer==root.Exit)
+                    {
+                        if(exitScheduled) return null;
+                        exitScheduled=true;
+                    }
+                    WakeThrough(pin,rank);
+                    return null;
+                }
+                pin.SentValue=value;
+                rank=pin.Consumer;
+            }
+            return null;
+        }
+
+        // The map only exists for a static SimpleDLS schedule. Every edge
+        // out of a Through pin has already passed the increasing-rank test.
+        // Edits drop the map before changing ranks, restoring ordinary Mark.
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        void WakeThrough(SimPin pin,int source)
+        {
+            int target=pin.Consumer;
+            if(routes==null) { Mark(target,source,false); return; }
+            if(pin.RouteSlot < -1) { NotifySubscriber(~pin.RouteSlot); return; }
+            if(recurrent.Length!=0) code[target].DeliveryOnly=false;
+            WakeCurrent(target);
+        }
+
         void ForwardThrough(SimPin port)
         {
             int pending=0;
             while(true)
             {
-                port.SentValue=port.State;
-                var targets=port.ConnectedTargetPins;
-                if(targets.Length==1)
+                if(port.RouteSlot>0 && routes!=null)
                 {
-                    var target=targets[0];
-                    uint prior=target.State;
-                    target.Copy(port);
-                    Bypassed++;
-                    Links++;
-                    if(prior!=target.State)
-                    {
-                        if(target.Through && target.Sent) { port=target; continue; }
-                        Mark(target.Consumer,port.Consumer,false);
-                    }
+                    port=SendRoute(port,routes[port.RouteSlot-1]);
+                    if(port!=null) continue;
                 }
                 else
                 {
-                    foreach(var target in targets)
+                    var targets=port.ConnectedTargetPins;
+                    uint value=port.SentValue=port.State;
+                    Bypassed+=targets.Length;
+                    Links+=targets.Length;
+                    if(targets.Length==1)
                     {
+                        var target=targets[0];
                         uint prior=target.State;
                         target.Copy(port);
-                        Bypassed++;
-                        BranchCopies++;
-                        Links++;
-                        if(prior==target.State) continue;
-                        if(target.Through && target.Sent) forkStack[pending++]=target;
-                        else Mark(target.Consumer,port.Consumer,false);
+                        if(prior!=value)
+                        {
+                            if(target.Through && target.Sent) { port=target; continue; }
+                            WakeThrough(target,port.Consumer);
+                        }
+                    }
+                    else
+                    {
+                        BranchCopies+=targets.Length;
+                        int parent=port.parentChip.ID,source=port.ID;
+                        foreach(var target in targets)
+                        {
+                            uint prior=target.State;
+                            target.State=value;
+                            target.latestSourceID=source;
+                            target.latestSourceParentChipID=parent;
+                            if(prior==value) continue;
+                            if(target.Through && target.Sent) forkStack[pending++]=target;
+                            else WakeThrough(target,port.Consumer);
+                        }
                     }
                 }
                 if(pending==0) return;
@@ -299,7 +441,10 @@ namespace DLS.Simulation
                         uint before=target.State;
                         target.Copy(output);
                         if(before==value) continue;
-                        if(shortcuts && target.Through && rank<target.Consumer && target.Sent) ForwardThrough(target);
+                        // Feedback and subscriptions share the same lifetime.
+                        // Back edges still go through the next-tick queue.
+                        if(target.RouteSlot < -1 && routes!=null && rank<target.Consumer) NotifySubscriber(~target.RouteSlot);
+                        else if(shortcuts && target.Through && rank<target.Consumer && target.Sent) ForwardThrough(target);
                         else Mark(target.Consumer,rank,false);
                     }
                 }

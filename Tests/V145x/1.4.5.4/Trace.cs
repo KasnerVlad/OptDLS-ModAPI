@@ -6,10 +6,12 @@ namespace DLS.Simulation
     {
         internal static long TraceCopies;
         internal long TraceCalls,TraceTime,TraceBoundary;
+        internal long TraceEdges,TraceSaved,TraceSubscribers;
         long marks,duplicates,deferred,portMarks;
         internal void StartRoutes()
         {
             TraceCopies=TraceCalls=TraceTime=TraceBoundary=marks=duplicates=deferred=portMarks=0;
+            TraceEdges=TraceSaved=TraceSubscribers=0;
         }
 
         void TraceMark(int rank,bool later)
@@ -45,9 +47,11 @@ namespace DLS.Simulation
                     }
                 }
             }
+            int paths=0,mapBytes=0;
+            // map size
             File.WriteAllText(Path.Combine(folder,"trace.csv"),
-                "time,calls,copies,boundaries,marks,duplicates,deferred,port_marks,through,forks,driver,reverse,width,conflict,unused,effect,order,terminal\n"+
-                $"{TraceTime},{TraceCalls},{TraceCopies},{TraceBoundary},{marks},{duplicates},{deferred},{portMarks},{through},{forks},{driver},{reverse},{width},{conflict},{output},{effect},{orderStop},{terminal}\n");
+                "time,calls,copies,boundaries,marks,duplicates,deferred,port_marks,through,forks,driver,reverse,width,conflict,unused,effect,order,terminal,paths,map_bytes,edges,saved,subscribers\n"+
+                $"{TraceTime},{TraceCalls},{TraceCopies},{TraceBoundary},{marks},{duplicates},{deferred},{portMarks},{through},{forks},{driver},{reverse},{width},{conflict},{output},{effect},{orderStop},{terminal},{paths},{mapBytes},{TraceEdges},{TraceSaved},{TraceSubscribers}\n");
         }
     }
 }

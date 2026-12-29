@@ -79,6 +79,12 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-verifyRoutes145"))
+            {
+                VerifyRoutes145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-verifyActive145"))
             {
                 VerifyFeedback145();
