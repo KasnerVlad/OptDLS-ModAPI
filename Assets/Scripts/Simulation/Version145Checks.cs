@@ -1968,16 +1968,19 @@ namespace DLS.Simulation
                             {
                                 Check(state==expected[t],$"dense delivery {n}/{mode}/{t} expected {expected[t]} got {state}");
                                 retained??=plan.CaptureSchedule();
-                                if(t<68) Check(retained(),"dense delivery replaced schedule");
-                                bool local=t>=2 && t<80 && t is not (68 or 69 or 72);
+                                bool drivers=EventPlan.LocalDrivers && EventPlan.EventBuses &&
+                                    EventPlan.SparseBuses && Simulator.FastConflicts;
+                                if(t<68 || drivers) Check(retained(),"dense delivery replaced schedule");
+                                bool fallback=!drivers && t is 68 or 69;
+                                bool local=t>=2 && t<80 && !fallback && t!=72;
                                 bool branch=t is >=18 and <=50 or 66 or 73 or 74 or 77;
-                                Check(passes==(branch ? 1 : 0) && ordered==(t is 0 or 68 or 69 ? n : 0),$"dense pass {n}/{mode}/{t}");
+                                Check(passes==(branch ? 1 : 0) && ordered==(t==0 || fallback ? n : 0),$"dense pass {n}/{mode}/{t}");
                                 Check(checks==(mode==1 && local ? 2*n : 0),$"child input scan {n}/{mode}/{t}");
                                 int edges=n-(t>=18 && t<50 ? 1 : 0)-(t is 30 or 31 or >=77 ? 1 : 0);
                                 int exits=n-(t is >=20 and <24 or 34 or 35 ? 1 : 0);
                                 Check(dense==(mode==2 && branch ? edges+exits : 0),$"dense stamps {n}/{mode}/{t}");
                                 Check(fixedStamps==(mode==2 && local && !branch ? edges : 0),$"fixed stamps {n}/{mode}/{t}");
-                                Check(builds==(mode==2 && t is 2 or 50 or 66 or 70 or 74 or 78 ? 1 : 0),$"fixed index {n}/{mode}/{t}");
+                                Check(builds==(mode==2 && (t is 2 or 50 or 66 or 74 or 78 || t==70 && !drivers) ? 1 : 0),$"fixed index {n}/{mode}/{t}");
                             }
                             if(round==0 && variant<3)
                                 log.WriteLine($"{n},{mode},{t},{ordered},{passes},{checks},{dense},{fixedStamps},{builds},{metadataPorts},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{us:F2}");
@@ -2103,7 +2106,9 @@ namespace DLS.Simulation
                                 retained??=plan.CaptureSchedule();
                                 if(t>=2 && t<=50) Check(retained() && ordered==0,$"schedule changed {n}/{t}");
                                 if(t>=2 && t<50) Check(ops<=3,"unrelated gates executed");
-                                if(t==51 || t==52) Check(ordered==n,"missed conflict fallback");
+                                if(t==51 || t==52)
+                                    Check(ordered==(EventPlan.LocalDrivers && EventPlan.EventBuses && EventPlan.SparseBuses &&
+                                        Simulator.FastConflicts ? 0 : n),"wrong conflict path");
                                 if(t>=53) Check(ordered==0,"failed to recover "+n+"/"+t);
                                 if(t==54 && n>1 && EventPlan.BitPrograms && EventPlan.LocalLeaves && EventPlan.LaneGroups)
                                     Check(plan.LimitedGroups>0,"new dependency crossed an active lane group");
@@ -2300,6 +2305,11 @@ namespace DLS.Simulation
                                 if(t==38) Check(growth==0 && moved<=140,"excessive batch moves");
                                 if(t==45) Check(plan.SectionsAdded==81 && plan.SectionsRemoved==81,"missing ordered edits");
                                 if(t==45) Check(ordered==0 && executed==n+2,"forced Refresh did not drain all ranks");
+                                // Mode 1 explicitly forces a full pass on tick 38.
+                                if(t>=(mode==1 ? 40 : 39) && t<=42 && EventPlan.LocalDrivers && EventPlan.EventBuses &&
+                                   EventPlan.SparseBuses && Simulator.FastConflicts)
+                                    Check(ordered==0 && executed<=3 && passes==0 && binds==0 && plan.CheckOrderSlots(),
+                                        $"driver traversed neighbours {n}/{mode}/{t}: {plan.EditFallback}");
                                 if(t is 43 or 44 && EventPlan.StablePorts)
                                     Check(ordered==0 && executed<=3 && passes==0 && binds==0 && plan.CheckOrderSlots(),
                                         $"port traversed neighbours {n}/{mode}/{t}: {plan.EditFallback}");
@@ -2314,7 +2324,7 @@ namespace DLS.Simulation
                             double us=1e6/Stopwatch.Frequency;
                             string reason=t==45 ? "Refresh" : !enabled ? "recompile" :
                                 t is 43 or 44 ? plan.EditFallback??"interface" :
-                                t is 40 or 41 ? "driver transition" : t==42 ? "pending refresh" : passes>0 ? "order" : "stable";
+                                t is 40 or 41 ? plan.EditFallback??"local driver" : passes>0 ? "order" : "stable";
                             log.WriteLine($"{n},{enabled},{t},{plan.Count},{plan.OrderedCapacity},{growth},{moved},{plan.SectionsAdded},{plan.SectionsRemoved},{Simulator.rng.draws},{Simulator.Pcg},{state.Item1:x16},{state.Item2:x16},{(applied-start)*us:F2},{(end-start)*us:F2},{mode},{kept},{ordered},{executed},1,{(end-applied)*us:F2},{passes},{binds},{reason}");
                         }
                     }
@@ -5417,6 +5427,7 @@ namespace DLS.Simulation
                 VerifySections145(false);
                 VerifySections145(true);
                 VerifyOrderedStorage145();
+                VerifyLocalDrivers145();
                 VerifyPorts145();
                 VerifyOrderedTimers145();
                 VerifyEditGroups145();

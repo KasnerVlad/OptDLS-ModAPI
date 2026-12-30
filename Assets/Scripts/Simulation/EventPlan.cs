@@ -402,11 +402,26 @@ namespace DLS.Simulation
                 spare.Clear(0,codeCount);
                 scattered=false;
             }
+            // Certify independent children while already visiting their
+            // outputs. The very first edit may itself add a second driver.
+            independentDrivers=LocalDrivers && codeCount==root.SubChips.Length+2 && code[0].Boundary &&
+                root.Exit==codeCount-1 && noCallbacks && !rebuildOrder && order==null;
             for(int i=0;i<codeCount;i++)
             {
                 var op=code[i];
                 SetRank(op,i);
-                foreach(var p in op.Write) p.Sent=false;
+                if(independentDrivers && !op.Boundary)
+                {
+                    independentDrivers=IndependentCandidate(op);
+                    op.Degree=0;
+                }
+                foreach(var p in op.Write)
+                {
+                    p.Sent=false;
+                    if(independentDrivers && !op.Boundary)
+                        foreach(var target in p.ConnectedTargetPins)
+                            if(target.parentChip!=root || target.numInputConnections!=1) independentDrivers=false;
+                }
                 op.Region?.Invalidate();
                 if(!op.Chip.ImageView) op.Native?.Invalidate();
             }
@@ -418,11 +433,23 @@ namespace DLS.Simulation
                 for(int i=0;i<codeCount;i++) code[i].TimerId=timerRanks[i]=i;
                 order=new LocalOrder(this);
             }
+#if SIM_TEST || UNITY_EDITOR
+            long start=ProfileDrivers ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+#endif
             current.MarkPrefix(codeCount);
             if(!next.Empty) next.MarkPrefix(0);
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverPrefix+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
+#endif
             calendar.Clear();
             BindSignals();
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) start=System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
             BindBuses();
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverBind+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
+#endif
             CompileTransfers(true);
             BindMixed();
         }
@@ -475,6 +502,7 @@ namespace DLS.Simulation
 
         public void Tick(bool frozen=false)
         {
+            if(wireOrder==WireOrder.Rotate && !frozen && TryInputLeaf()) return;
             frozen &= noCallbacks;
             if(single!=null)
             {

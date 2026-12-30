@@ -120,7 +120,12 @@ namespace DLS.Simulation
 
         void ResetStableWires(bool ordered=false)
         {
+#if SIM_TEST || UNITY_EDITOR
+            long start=ProfileDrivers ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
+#endif
             readyChildren?.ForgetEndpoints();
+            driverChoices=null;
+            sparseDriverEdits=independentDrivers=false;
             inputPorts=outputPorts=null;
             fixedPeers=null;
             fixedPeersValid=false;
@@ -129,6 +134,9 @@ namespace DLS.Simulation
             canCheckWires=ordered;
             wireOrder=WireOrder.Unknown;
             pendingEdit=StableEdit.None;
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverReset+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
+#endif
         }
 
         // An order request with no stable edit is a mandatory traversal.
@@ -171,7 +179,8 @@ namespace DLS.Simulation
         bool VerifyWireOrder(bool collect=false)
         {
             canCheckWires=false;
-            if(!noCallbacks || order!=null || single!=null || recurrent.Length!=0 ||
+            if(!noCallbacks || order!=null || single!=null ||
+               recurrent.Length!=0 && !RootBusesOnly ||
                codeCount!=root.SubChips.Length+2 || root.Exit!=codeCount-1) return false;
             bool chain=true;
             SimPin[] receivers=null;
@@ -217,7 +226,8 @@ namespace DLS.Simulation
                 if(source.ConnectedTargetPins.Length==0) continue;
                 inputs?.Collect(source);
                 foreach(var target in source.ConnectedTargetPins)
-                    if(!BoundaryEdge(source,target)) return false;
+                    if(!BoundaryEdge(source,target) &&
+                       !(RootBusesOnly && target.isInput && target.parentChip!=root)) return false;
             }
             if(IndexPorts && root.OutputPins.Length>=64)
             {
@@ -345,7 +355,7 @@ namespace DLS.Simulation
         // is safe only if it has no predecessor among the other children.
         bool CanKeepSectionOrder(EventPlan section,int at)
         {
-            if(!StableSections || !StableWires ||
+            if(!StableSections || !StableWires || compiledBuses ||
                section!=null && (section.codeCount!=1 || !IndependentCandidate(section.code[0]))) return false;
             if(wireOrder==WireOrder.Unknown)
             {
@@ -385,7 +395,8 @@ namespace DLS.Simulation
             bool peer=source.parentChip!=root && target.parentChip!=root;
             bool supported=peer ? BranchWires && !source.isInput && target.isInput && producer.Rank<consumer.Rank :
                 BoundaryEdge(source,target);
-            if(!StableWires || !supported || target.numInputConnections!=(adding?1:0))
+            if(!StableWires || !supported || target.numInputConnections!=(adding?1:0) ||
+               peer && compiledBuses && !RootBusesOnly)
             {
                 ResetStableWires();
                 return;
@@ -457,9 +468,15 @@ namespace DLS.Simulation
             if(pendingEdit==StableEdit.None || !StableWires) return false;
             // A port alone cannot make an ineligible program eligible.
             // Keep the previous batch choice, including any deferred bind.
-            if(pendingEdit==StableEdit.Dependencies) mixedPending=Mixed==null;
+            if(pendingEdit==StableEdit.Dependencies) mixedPending=Mixed==null && !sparseDriverEdits;
             pendingEdit=StableEdit.None;
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverTickStart=System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
             Tick();
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverTickEnd=System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
             // Choosing slot zero and swapping it with each successive
             // tail is a left rotation. Keep execution ranks stable until
             // a dependent edit actually needs the public order again.
@@ -513,6 +530,9 @@ namespace DLS.Simulation
                 BranchPasses++;
 #endif
             }
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverRotationEnd=System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
             if(!StampWires && wireOrder!=WireOrder.Rotate && !sparse)
             {
                 foreach(var child in children)
@@ -548,6 +568,9 @@ namespace DLS.Simulation
                 for(int i=0;i<length;i++)
                     if(outputs[i].numInputConnections!=0) Stamp(outputs[i]);
             }
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers) DriverMetadataEnd=System.Diagnostics.Stopwatch.GetTimestamp();
+#endif
             return true;
         }
 
@@ -579,7 +602,7 @@ namespace DLS.Simulation
         static void Stamp(SimPin target)
         {
             target.lastUpdatedFrameIndex=Simulator.simulationFrame;
-            target.numInputsReceivedThisFrame=1;
+            target.numInputsReceivedThisFrame=target.numInputConnections;
         }
     }
 }

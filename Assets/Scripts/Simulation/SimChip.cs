@@ -424,10 +424,10 @@ namespace DLS.Simulation
 		internal int RemovePort(SimPin pin)
 		{
 			ref var pins=ref (pin.isInput ? ref InputPins : ref OutputPins);
-			int index=Array.IndexOf(pins,pin);
+			int index=pins[^1]==pin ? pins.Length-1 : Array.IndexOf(pins,pin);
 			var kept=new SimPin[pins.Length-1];
-			Array.Copy(pins,kept,index);
-			Array.Copy(pins,index+1,kept,index,kept.Length-index);
+			if(index>0) Array.Copy(pins,kept,index);
+			if(index<kept.Length) Array.Copy(pins,index+1,kept,index,kept.Length-index);
 			pins=kept;
 			pinMap.Remove((pin.ID,0));
 			return index;
@@ -460,20 +460,7 @@ namespace DLS.Simulation
 		{
 			try
 			{
-				SimPin sourcePin = GetSimPinFromAddress(sourcePinAddress);
-				(SimPin targetPin, SimChip targetChip) = GetSimPinFromAddressWithChip(targetPinAddress);
-
-
-				EditTransaction.Current?.Save(sourcePin);
-				EditTransaction.Current?.Save(targetPin);
-				if(targetChip!=null) EditTransaction.Current?.Save(targetChip);
-				sourcePin.EditEdge(sourcePin.ConnectedTargetPins.Length,true);
-				Array.Resize(ref sourcePin.ConnectedTargetPins, sourcePin.ConnectedTargetPins.Length + 1);
-				sourcePin.ConnectedTargetPins[^1] = targetPin;
-				targetPin.Detach();
-				targetPin.AddSource(sourcePin);
-				targetPin.numInputConnections++;
-				if (targetPin.numInputConnections == 1 && targetChip != null) targetChip.numConnectedInputs++;
+				ConnectPins(GetSimPinFromAddress(sourcePinAddress),GetSimPinFromAddress(targetPinAddress));
 			}
 			catch (Exception) when (EditTransaction.Current==null)
 			{
@@ -482,10 +469,27 @@ namespace DLS.Simulation
 			}
 		}
 
-		public void RemoveConnection(PinAddress sourcePinAddress, PinAddress targetPinAddress)
+		internal void ConnectPins(SimPin sourcePin,SimPin targetPin)
 		{
-			SimPin sourcePin = GetSimPinFromAddress(sourcePinAddress);
-			(SimPin removeTargetPin, SimChip targetChip) = GetSimPinFromAddressWithChip(targetPinAddress);
+			var targetChip=targetPin.parentChip;
+			EditTransaction.Current?.Save(sourcePin);
+			EditTransaction.Current?.Save(targetPin);
+			if(targetChip!=this) EditTransaction.Current?.Save(targetChip);
+			sourcePin.EditEdge(sourcePin.ConnectedTargetPins.Length,true);
+			Array.Resize(ref sourcePin.ConnectedTargetPins, sourcePin.ConnectedTargetPins.Length + 1);
+			sourcePin.ConnectedTargetPins[^1] = targetPin;
+			targetPin.Detach();
+			targetPin.AddSource(sourcePin);
+			targetPin.numInputConnections++;
+			if(targetPin.numInputConnections==1 && targetChip!=this) targetChip.numConnectedInputs++;
+		}
+
+		public void RemoveConnection(PinAddress sourcePinAddress, PinAddress targetPinAddress) =>
+			DisconnectPins(GetSimPinFromAddress(sourcePinAddress),GetSimPinFromAddress(targetPinAddress));
+
+		internal void DisconnectPins(SimPin sourcePin,SimPin removeTargetPin)
+		{
+			var targetChip=removeTargetPin.parentChip==this ? null : removeTargetPin.parentChip;
 
 			// Remove first matching connection
 			for (int i = 0; i < sourcePin.ConnectedTargetPins.Length; i++)

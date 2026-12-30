@@ -1,0 +1,140 @@
+--- a/Assets/Scripts/Simulation/DriverChecks145.cs
++++ b/Assets/Scripts/Simulation/DriverChecks145.cs
+@@ -11,6 +11,7 @@
+     {
+         internal static bool ProfileDrivers;
+         internal static long DriverRefresh,DriverReset,DriverBind,DriverPrefix;
++        internal static long DriverTickStart,DriverTickEnd,DriverRotationEnd,DriverMetadataEnd;
+     }
+ 
+     public static partial class SimulationTests
+@@ -18,6 +19,14 @@
+         static void DriverBench145(bool profile)
+         {
+             EventPlan.ProfileDrivers=profile;
++            var args=Environment.GetCommandLineArgs();
++            int index=Array.IndexOf(args,"-driverSamples");
++            int samples=index<0 ? 31 : int.Parse(args[index+1]);
++            bool isolated=Array.IndexOf(args,"-isolatedPort")>=0;
++            bool compact=Array.IndexOf(args,"-compactTrace")>=0;
++            bool series=Array.IndexOf(args,"-driverSeries145")>=0;
++            if(samples<=0 || series && (isolated || compact || profile))
++                throw new ArgumentException("Invalid driver benchmark options");
+             Simulator.Model=PropagationModel.SimpleDLS;
+             Simulator.Native=Simulator.UseTables=false;
+             var c=new Circuit();
+@@ -28,18 +37,26 @@
+             for(int i=0;i<4096;i++) c.Gate("NAND");
+             var target=new PinAddress(gate.PinOwnerID,library.GetChipDescription("NAND").InputPins[1].ID);
+             var desc=c.Description("driver edit");
++            // In the timing series only reuse the immutable definition. Each
++            // trial still has a new root, plan, ports, audio and random state.
++            var definition=series ? library.Compiler.Compile(desc,false) : null;
++            var rows=new (long apply,long step,long ordered,long executed,long copied,int passes,int binds,
++                ulong hash,ulong metadata,uint pcg,long draws)[9];
+             using var log=new StreamWriter(folder+"/drivers145.csv");
+             log.WriteLine("run,tick,open,first,apply,step,total,ordered,executed,copied,passes,binds,refresh,reset,bind,prefix,bytes,hash,metadata,pcg,draws");
+-            for(int run=-3;run<31;run++)
++            using var stages=profile ? new StreamWriter(folder+"/port-stages145.csv") : null;
++            stages?.WriteLine("run,tick,apply,entry,tick_body,rotate,stamp,exit,total,mixed");
++            for(int run=-3;run<samples;run++)
+             {
+                 Simulator.Reset(619);
+                 long start=Stopwatch.GetTimestamp();
+-                var root=Simulator.BuildSimChip(desc,library);
++                var root=series ? DefinitionCompiler.Instantiate(definition,-1,null) : Simulator.BuildSimChip(desc,library);
+                 var audio=new SimAudio();
+                 long opened=Stopwatch.GetTimestamp();
+                 Simulator.RunSimulationStep(root,null,audio);
+                 long first=Stopwatch.GetTimestamp()-opened;
+                 Simulator.RunSimulationStep(root,null,audio);
++                var edited=series ? root.GetSimPinFromAddress(target).parentChip : null;
+                 for(int t=37;t<=45;t++)
+                 {
+                     var plan=Simulator.Plan;
+@@ -49,15 +66,16 @@
+                     {
+                         case 37: Simulator.AddConnection(root,y,target); Simulator.RemoveConnection(root,y,target); break;
+                         case 39: Simulator.AddConnection(root,y,target); break;
+-                        case 40: Simulator.AddConnection(root,x,target); break;
++                        case 40: if(!isolated) Simulator.AddConnection(root,x,target); break;
+                         case 41: Simulator.RemoveConnection(root,y,target); break;
+-                        case 42: Simulator.RemoveConnection(root,x,target); break;
++                        case 42: if(!isolated) Simulator.RemoveConnection(root,x,target); break;
+                         case 43: Simulator.AddPin(root,987654,false,1); break;
+                         case 44: Simulator.RemovePin(root,987654); break;
+                     }
+                     root.InputPins[0].State=(uint)(t&1);
+                     root.InputPins[1].State=t%3==0 ? 0xffff0000u : (uint)(t/2&1);
+                     EventPlan.DriverRefresh=EventPlan.DriverReset=EventPlan.DriverBind=EventPlan.DriverPrefix=0;
++                    if(profile) EventPlan.DriverTickStart=0;
+                     long alloc=GC.GetAllocatedBytesForCurrentThread();
+                     long before=Stopwatch.GetTimestamp();
+                     Simulator.ApplyModifications();
+@@ -67,8 +85,29 @@
+                     long end=Stopwatch.GetTimestamp();
+                     long bytes=AllocatedSince(alloc);
+                     Check(plan==Simulator.Plan,"lost plan");
+-                    if(run>=0) log.WriteLine($"{run},{t},{opened-start},{first},{applied-before},{end-applied},{end-before},{Simulator.OrderedChildren-ordered},{plan.Executed-executed},{plan.OrderCopies-copies},{plan.OrderPasses-passes},{plan.MixedBinds-binds},{EventPlan.DriverRefresh},{EventPlan.DriverReset},{EventPlan.DriverBind},{EventPlan.DriverPrefix},{bytes},{Digest(root,1):x16},{OrderMetadata(root,1):x16},{Simulator.Pcg},{Simulator.rng.draws}");
++                    if(series)
++                    {
++                        // Do not traverse all independent neighbours twice or
++                        // format CSV between adjacent latency measurements.
++                        // Record the edited chip, root output and generators
++                        // on every step, plus the entire graph after the batch.
++                        ulong hash=t==45 ? Digest(root,1) : PinHash(Digest(edited,1),root.OutputPins[0]);
++                        ulong meta=t==45 ? OrderMetadata(root,1) : OrderMetadata(edited,1);
++                        rows[t-37]=(applied-before,end-applied,Simulator.OrderedChildren-ordered,
++                            plan.Executed-executed,plan.OrderCopies-copies,plan.OrderPasses-passes,
++                            plan.MixedBinds-binds,hash,meta,Simulator.Pcg,Simulator.rng.draws);
++                        continue;
++                    }
++                    if(profile && run>=0 && EventPlan.DriverTickStart!=0)
++                        stages.WriteLine($"{run},{t},{applied-before},{EventPlan.DriverTickStart-applied},{EventPlan.DriverTickEnd-EventPlan.DriverTickStart},{EventPlan.DriverRotationEnd-EventPlan.DriverTickEnd},{EventPlan.DriverMetadataEnd-EventPlan.DriverRotationEnd},{end-EventPlan.DriverMetadataEnd},{end-before},{plan.Mixed!=null}");
++                    if(run>=0 && (!compact || t==45)) log.WriteLine($"{run},{t},{opened-start},{first},{applied-before},{end-applied},{end-before},{Simulator.OrderedChildren-ordered},{plan.Executed-executed},{plan.OrderCopies-copies},{plan.OrderPasses-passes},{plan.MixedBinds-binds},{EventPlan.DriverRefresh},{EventPlan.DriverReset},{EventPlan.DriverBind},{EventPlan.DriverPrefix},{bytes},{Digest(root,1):x16},{OrderMetadata(root,1):x16},{Simulator.Pcg},{Simulator.rng.draws}");
+                 }
++                if(series && run>=0)
++                    for(int i=0;i<rows.Length;i++)
++                    {
++                        var r=rows[i];
++                        log.WriteLine($"{run},{37+i},{opened-start},{first},{r.apply},{r.step},{r.apply+r.step},{r.ordered},{r.executed},{r.copied},{r.passes},{r.binds},0,0,0,0,-1,{r.hash:x16},{r.metadata:x16},{r.pcg},{r.draws}");
++                    }
+             }
+             Simulator.Reset();
+             EventPlan.ProfileDrivers=false;
+--- a/Assets/Scripts/Simulation/IndependentWires.cs
++++ b/Assets/Scripts/Simulation/IndependentWires.cs
+@@ -465,7 +465,13 @@
+             // Keep the previous batch choice, including any deferred bind.
+             if(pendingEdit==StableEdit.Dependencies) mixedPending=Mixed==null;
+             pendingEdit=StableEdit.None;
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverTickStart=System.Diagnostics.Stopwatch.GetTimestamp();
++#endif
+             Tick();
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverTickEnd=System.Diagnostics.Stopwatch.GetTimestamp();
++#endif
+             // Choosing slot zero and swapping it with each successive
+             // tail is a left rotation. Keep execution ranks stable until
+             // a dependent edit actually needs the public order again.
+@@ -519,6 +525,9 @@
+                 BranchPasses++;
+ #endif
+             }
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverRotationEnd=System.Diagnostics.Stopwatch.GetTimestamp();
++#endif
+             if(!StampWires && wireOrder!=WireOrder.Rotate && !sparse)
+             {
+                 foreach(var child in children)
+@@ -554,6 +563,9 @@
+                 for(int i=0;i<length;i++)
+                     if(outputs[i].numInputConnections!=0) Stamp(outputs[i]);
+             }
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverMetadataEnd=System.Diagnostics.Stopwatch.GetTimestamp();
++#endif
+             return true;
+         }
+ 

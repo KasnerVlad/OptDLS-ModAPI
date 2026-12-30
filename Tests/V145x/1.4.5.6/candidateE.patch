@@ -1,0 +1,25 @@
+--- a/Assets/Scripts/Simulation/DriverEdits.cs
++++ b/Assets/Scripts/Simulation/DriverEdits.cs
+@@ -5,10 +5,7 @@
+ {
+     internal sealed partial class EventPlan
+     {
+-        // Opt in until both latency guard series pass (1.4.5.6, tick 44).
+-        internal static readonly bool LocalDrivers=
+-            Array.IndexOf(Environment.GetCommandLineArgs(),"-localDriverEdits")>=0 &&
+-            Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedDriverEdits")<0;
++        internal static bool LocalDrivers=Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedDriverEdits")<0;
+         bool sparseDriverEdits,independentDrivers;
+         List<(Bus bus,int driver)> driverChoices;
+ 
+--- a/Assets/Scripts/Simulation/Simulator.cs
++++ b/Assets/Scripts/Simulation/Simulator.cs
+@@ -991,7 +991,7 @@
+ 						stagedPorts[(owner,cmd.removePinID)]=null;
+ 						break;
+ 					default:
+-						bool only=EventPlan.LocalDrivers && edits.Count==1;
++						bool only=edits.Count==1;
+ 						var source=only ? owner.GetSimPinFromAddress(cmd.sourcePinAddress) : Endpoint(cmd.sourcePinAddress);
+ 						var target=only ? owner.GetSimPinFromAddress(cmd.targetPinAddress) : Endpoint(cmd.targetPinAddress);
+ 						if(source.Width!=target.Width || source.isInput!=(source.parentChip==owner) ||

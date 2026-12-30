@@ -907,8 +907,9 @@ namespace DLS.Simulation
 		static readonly Dictionary<SimPin,int> degreeChanges = new();
 		static readonly HashSet<SimChip> retired = new();
 
-		static SimulationRandom StageEdits(SimulationRandom random)
+		static SimulationRandom StageEdits(SimulationRandom random,out (SimPin source,SimPin target) singleWire)
 		{
+			singleWire=default;
 			void RequireDisconnected(SimPin pin,bool source)
 			{
 				int degree=source ? pin.ConnectedTargetPins.Length : pin.numInputConnections;
@@ -949,6 +950,7 @@ namespace DLS.Simulation
 						return owner.GetSimPinFromAddress(address);
 					throw new InvalidOperationException("Wire references a retired port");
 				}
+				bool only=EventPlan.LocalDrivers && edits.Count==1;
 				switch(cmd.type)
 				{
 					case SimModifyCommand.ModificationType.RefreshDependencies:
@@ -981,20 +983,30 @@ namespace DLS.Simulation
 					case SimModifyCommand.ModificationType.AddPin:
 						int id=cmd.simPinToAdd.ID;
 						if(Child(id)!=null || Port(id)!=null) throw new InvalidOperationException("Duplicate port ID");
-						stagedPorts[(owner,id)]=cmd.simPinToAdd;
+						if(!only) stagedPorts[(owner,id)]=cmd.simPinToAdd;
 						break;
 					case SimModifyCommand.ModificationType.RemovePin:
 						owner.IndexView();
-						var removed=Port(cmd.removePinID);
+						var removed=only ? owner.IndexedPort(cmd.removePinID) : Port(cmd.removePinID);
 						if(removed!=null) RequireDisconnected(removed,removed.isInput);
-						stagedPorts[(owner,cmd.removePinID)]=null;
+						if(!only) stagedPorts[(owner,cmd.removePinID)]=null;
 						break;
 					default:
-						var source=Endpoint(cmd.sourcePinAddress);
-						var target=Endpoint(cmd.targetPinAddress);
+						var source=only ? owner.GetSimPinFromAddress(cmd.sourcePinAddress) : Endpoint(cmd.sourcePinAddress);
+						var target=only ? owner.GetSimPinFromAddress(cmd.targetPinAddress) : Endpoint(cmd.targetPinAddress);
 						if(source.Width!=target.Width || source.isInput!=(source.parentChip==owner) ||
 						    target.isInput!=(target.parentChip!=owner))
 							throw new InvalidOperationException("Incompatible wire endpoints");
+						// No preceding command can have replaced these pins, and
+						// no subsequent command can consult staged degrees.
+						if(only)
+						{
+							if(cmd.type==SimModifyCommand.ModificationType.RemoveConnection &&
+							   Array.IndexOf(source.ConnectedTargetPins,target)<0)
+								throw new InvalidOperationException("Missing wire in transaction");
+							singleWire=(source,target);
+							break;
+						}
 						var pair=(source,target);
 						if(!stagedWires.TryGetValue(pair,out int count))
 							foreach(var destination in source.ConnectedTargetPins) if(destination==target) count++;
@@ -1038,7 +1050,7 @@ namespace DLS.Simulation
 					// subsequent commands against the resulting graph and RNG state.
 					while(--remaining>0 && edits[^1].type!=SimModifyCommand.ModificationType.RefreshDependencies &&
 					      modificationQueue.TryDequeue(out var next)) edits.Add(next);
-					random=StageEdits(random);
+					random=StageEdits(random,out var singleWire);
 					SimChip batch=null;
 					for(int i=0;i<edits.Count;i++)
 					{
@@ -1071,7 +1083,7 @@ namespace DLS.Simulation
 							applied=true;
 							continue;
 						}
-						ApplyModification(cmd);
+						ApplyModification(cmd,singleWire);
 #if SIM_TEST || UNITY_EDITOR
 						EditFault?.Invoke();
 #endif
@@ -1099,7 +1111,7 @@ namespace DLS.Simulation
 			finally { ClearStaging(); }
 		}
 
-		static void ApplyModification(SimModifyCommand cmd)
+		static void ApplyModification(SimModifyCommand cmd,(SimPin source,SimPin target) singleWire)
 		{
 			if (cmd.type == SimModifyCommand.ModificationType.Configure)
 			{
@@ -1122,7 +1134,7 @@ namespace DLS.Simulation
 			if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
 			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
 			   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,
-			       cmd.type==SimModifyCommand.ModificationType.AddConnection))
+			       cmd.type==SimModifyCommand.ModificationType.AddConnection,singleWire))
 			{
 				cmd.modifyTarget.Template=null;
 				cmd.modifyTarget.Region=null;

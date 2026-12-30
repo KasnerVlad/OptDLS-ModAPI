@@ -43,7 +43,7 @@ namespace DLS.Simulation
             internal readonly List<(SimPin source,int choice)> Drivers=new();
             internal Op Last;
             internal bool Dirty=true, Random, Transient, CanSkipReplay;
-            internal int Active=-1;
+            internal int Active=-1, ClosingSlot;
             internal Bus(SimPin target) => Target=target;
         }
         Bus[] buses=Array.Empty<Bus>();
@@ -63,7 +63,8 @@ namespace DLS.Simulation
         uint decisionSeed;
         int randomBuses;
         bool noCallbacks;
-        internal int BusCount => buses.Length;
+        internal int BusCount { get; private set; }
+        int busDraws;
         internal int RandomBuses => randomBuses;
         Op[] required;
 
@@ -74,7 +75,8 @@ namespace DLS.Simulation
             // Unlink the old owners before rebuilding. An edit can turn the
             // former last driver into an ordinary gate absent from recurrent.
             // Its old decision offsets are invalid in the new bus table.
-            foreach(var previous in buses) previous.Last.Closing=null;
+            for(int i=0;i<BusCount;i++) buses[i].Last.Closing=null;
+            BusCount=busDraws=0;
             indexed=false;
             activeCount=activeLinks=driverCount=resolverCount=0;
             compiledBuses=false;
@@ -99,6 +101,8 @@ namespace DLS.Simulation
             }
             if(draws==0 || targets.Values.Any(b=>b.Drivers.Count!=b.Target.numInputConnections)) return;
             buses=targets.Values.ToArray();
+            BusCount=buses.Length;
+            busDraws=draws;
             decisions=new bool[draws];
             prefix=new PcgAdvance[draws+1];
             for(int i=0;i<=draws;i++) prefix[i]=new PcgAdvance(i);
@@ -111,11 +115,7 @@ namespace DLS.Simulation
                 // bus origin only copies its one input. Replaying a stable
                 // prefix that returns to the same value cannot affect it.
                 // Do not remove the initial resolution or any dirty wake.
-                var reader=code[b.Target.Consumer];
-                b.CanSkipReplay=ElideBusCopies && !reader.Boundary && !reader.RequiresTick &&
-                    reader.Chip.IsBuiltin && ChipTypeHelper.IsBusOriginType(reader.Chip.ChipType) &&
-                    reader.Read.Length==1 && reader.Read[0]==b.Target;
-                (b.Last.Closing??=new List<Bus>()).Add(b);
+                AttachClosing(b);
             }
             indexed=SparseBuses;
             if(indexed)
@@ -134,6 +134,17 @@ namespace DLS.Simulation
             }
             required=recurrent.Where(o=>o.RequiresTick).ToArray();
             compiledBuses=true;
+        }
+
+        void AttachClosing(Bus b)
+        {
+            var reader=code[b.Target.Consumer];
+            b.CanSkipReplay=ElideBusCopies && !reader.Boundary && !reader.RequiresTick &&
+                reader.Chip.IsBuiltin && ChipTypeHelper.IsBusOriginType(reader.Chip.ChipType) &&
+                reader.Read.Length==1 && reader.Read[0]==b.Target;
+            var closing=b.Last.Closing??=new List<Bus>();
+            b.ClosingSlot=closing.Count;
+            closing.Add(b);
         }
 
         // Membership changes only during Drain, never while enumerating the
@@ -223,13 +234,24 @@ namespace DLS.Simulation
             keys.Length==0 && clocks.Length==0 && noCallbacks && order==null &&
             HeldBuses && Quiet && InputEvents && Advance;
 
+        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+        void StampBuses(long frame)
+        {
+            var pins=stamps;
+            if(BusCount==pins.Length)
+            {
+                foreach(var pin in pins) pin.lastUpdatedFrameIndex=frame;
+            }
+            else for(int i=0;i<BusCount;i++) pins[i].lastUpdatedFrameIndex=frame;
+        }
+
         internal void HeldBusTick(uint seed,long frame)
         {
             decisionSeed=seed;
-            Simulator.Pcg=prefix[decisions.Length].Apply(seed);
-            foreach(var pin in stamps) pin.lastUpdatedFrameIndex=frame;
+            Simulator.Pcg=prefix[busDraws].Apply(seed);
+            StampBuses(frame);
             SkippedLinks+=driverCount;
-            ReusedResolutions+=buses.Length;
+            ReusedResolutions+=BusCount;
             QuietTicks++;
 #if SIM_TEST || UNITY_EDITOR
             HeldBusTicks++;
@@ -240,16 +262,15 @@ namespace DLS.Simulation
         {
             decisionSeed=Simulator.Pcg;
             if(Advance)
-                Simulator.Pcg=prefix[decisions.Length].Apply(decisionSeed);
+                Simulator.Pcg=prefix[busDraws].Apply(decisionSeed);
             else
-                for(int i=0;i<decisions.Length;i++) decisions[i]=Simulator.RandomBool();
+                for(int i=0;i<busDraws;i++) decisions[i]=Simulator.RandomBool();
             if(indexed)
             {
-                long frame=Simulator.simulationFrame;
-                foreach(var p in stamps) p.lastUpdatedFrameIndex=frame;
+                StampBuses(Simulator.simulationFrame);
                 BusVisits+=activeCount;
                 SkippedLinks+=driverCount-activeLinks;
-                ReusedResolutions+=buses.Length-activeCount;
+                ReusedResolutions+=BusCount-activeCount;
                 for(int i=0;i<activeCount;i++)
                 {
                     var bus=activeBuses[i];

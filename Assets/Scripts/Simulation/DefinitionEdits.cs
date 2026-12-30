@@ -677,6 +677,20 @@ namespace DLS.Simulation
 
         void RefreshConflictDrivers(HashSet<SimPin> sources)
         {
+#if SIM_TEST || UNITY_EDITOR
+            if(ProfileDrivers)
+            {
+                long start=System.Diagnostics.Stopwatch.GetTimestamp();
+                RefreshDriversCore(sources);
+                DriverRefresh+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
+                return;
+            }
+#endif
+            RefreshDriversCore(sources);
+        }
+
+        void RefreshDriversCore(HashSet<SimPin> sources)
+        {
             var changed=new HashSet<Op>();
             foreach(var pin in sources)
             {

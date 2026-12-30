@@ -1,0 +1,219 @@
+--- a/Assets/Scripts/Simulation/DriverEdits.cs
++++ b/Assets/Scripts/Simulation/DriverEdits.cs
+@@ -5,10 +5,7 @@
+ {
+     internal sealed partial class EventPlan
+     {
+-        // Opt in until both latency guard series pass (1.4.5.6, tick 44).
+-        internal static readonly bool LocalDrivers=
+-            Array.IndexOf(Environment.GetCommandLineArgs(),"-localDriverEdits")>=0 &&
+-            Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedDriverEdits")<0;
++        internal static bool LocalDrivers=Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedDriverEdits")<0;
+         bool sparseDriverEdits,independentDrivers;
+         List<(Bus bus,int driver)> driverChoices;
+ 
+--- a/Assets/Scripts/Simulation/EventBuses.cs
++++ b/Assets/Scripts/Simulation/EventBuses.cs
+@@ -234,22 +234,11 @@
+             keys.Length==0 && clocks.Length==0 && noCallbacks && order==null &&
+             HeldBuses && Quiet && InputEvents && Advance;
+ 
+-        [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+-        void StampBuses(long frame)
+-        {
+-            var pins=stamps;
+-            if(BusCount==pins.Length)
+-            {
+-                foreach(var pin in pins) pin.lastUpdatedFrameIndex=frame;
+-            }
+-            else for(int i=0;i<BusCount;i++) pins[i].lastUpdatedFrameIndex=frame;
+-        }
+-
+         internal void HeldBusTick(uint seed,long frame)
+         {
+             decisionSeed=seed;
+             Simulator.Pcg=prefix[busDraws].Apply(seed);
+-            StampBuses(frame);
++            for(int i=0;i<BusCount;i++) stamps[i].lastUpdatedFrameIndex=frame;
+             SkippedLinks+=driverCount;
+             ReusedResolutions+=BusCount;
+             QuietTicks++;
+@@ -267,7 +256,8 @@
+                 for(int i=0;i<busDraws;i++) decisions[i]=Simulator.RandomBool();
+             if(indexed)
+             {
+-                StampBuses(Simulator.simulationFrame);
++                long frame=Simulator.simulationFrame;
++                for(int i=0;i<BusCount;i++) stamps[i].lastUpdatedFrameIndex=frame;
+                 BusVisits+=activeCount;
+                 SkippedLinks+=driverCount-activeLinks;
+                 ReusedResolutions+=BusCount-activeCount;
+--- a/Assets/Scripts/Simulation/LocalEdits.cs
++++ b/Assets/Scripts/Simulation/LocalEdits.cs
+@@ -902,8 +902,7 @@
+             return true;
+         }
+ 
+-        internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding,
+-            (SimPin source,SimPin target) singleWire=default)
++        internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding)
+         {
+             bool Reject(string reason) { EditFallback=reason; return false; }
+             if(LocalEnabled && snapshot && single==null)
+@@ -943,20 +942,20 @@
+             if(!LocalEnabled || snapshot || Graph==null || chip!=root ||
+                codeCount<2 || !code[0].Boundary)
+                 return Reject("order, snapshot, opaque or collapsed root");
+-            var source=singleWire.source??chip.GetSimPinFromAddress(from);
+-            var target=singleWire.target??chip.GetSimPinFromAddress(to);
++            var source=chip.GetSimPinFromAddressWithChip(from).pin;
++            var target=chip.GetSimPinFromAddressWithChip(to).pin;
+             var producer=SourceOperation(source);
+             var consumer=code[target.Consumer];
+             bool self=source.parentChip==target.parentChip && source.parentChip!=root;
+             bool nested=producer.Boundary && source.parentChip!=root || consumer.Boundary && target.parentChip!=root;
+             var writers=nested?Writers(producer,source):null;
+-            if(!adding && singleWire.source==null && !source.ConnectedTargetPins.Contains(target)) return Reject("missing route");
++            if(!adding && !source.ConnectedTargetPins.Contains(target)) return Reject("missing route");
+             int before=target.numInputConnections;
+             bool transition=before>(adding ? 0 : 1);
+             string fallback=transition ? DriverOrderFallback(source,target,producer,consumer,adding) : null;
+             Graph.Visited=Graph.Changed=0;
+-            if(adding) chip.ConnectPins(source,target);
+-            else chip.DisconnectPins(source,target);
++            if(adding) chip.AddConnection(from,to);
++            else chip.RemoveConnection(from,to);
+             if(target.numInputConnections==before) return Reject("rejected route");
+             if(nested)
+             {
+--- a/Assets/Scripts/Simulation/SimChip.cs
++++ b/Assets/Scripts/Simulation/SimChip.cs
+@@ -460,7 +460,20 @@
+ 		{
+ 			try
+ 			{
+-				ConnectPins(GetSimPinFromAddress(sourcePinAddress),GetSimPinFromAddress(targetPinAddress));
++				SimPin sourcePin = GetSimPinFromAddress(sourcePinAddress);
++				(SimPin targetPin, SimChip targetChip) = GetSimPinFromAddressWithChip(targetPinAddress);
++
++
++				EditTransaction.Current?.Save(sourcePin);
++				EditTransaction.Current?.Save(targetPin);
++				if(targetChip!=null) EditTransaction.Current?.Save(targetChip);
++				sourcePin.EditEdge(sourcePin.ConnectedTargetPins.Length,true);
++				Array.Resize(ref sourcePin.ConnectedTargetPins, sourcePin.ConnectedTargetPins.Length + 1);
++				sourcePin.ConnectedTargetPins[^1] = targetPin;
++				targetPin.Detach();
++				targetPin.AddSource(sourcePin);
++				targetPin.numInputConnections++;
++				if (targetPin.numInputConnections == 1 && targetChip != null) targetChip.numConnectedInputs++;
+ 			}
+ 			catch (Exception) when (EditTransaction.Current==null)
+ 			{
+@@ -469,27 +482,10 @@
+ 			}
+ 		}
+ 
+-		internal void ConnectPins(SimPin sourcePin,SimPin targetPin)
+-		{
+-			var targetChip=targetPin.parentChip;
+-			EditTransaction.Current?.Save(sourcePin);
+-			EditTransaction.Current?.Save(targetPin);
+-			if(targetChip!=this) EditTransaction.Current?.Save(targetChip);
+-			sourcePin.EditEdge(sourcePin.ConnectedTargetPins.Length,true);
+-			Array.Resize(ref sourcePin.ConnectedTargetPins, sourcePin.ConnectedTargetPins.Length + 1);
+-			sourcePin.ConnectedTargetPins[^1] = targetPin;
+-			targetPin.Detach();
+-			targetPin.AddSource(sourcePin);
+-			targetPin.numInputConnections++;
+-			if(targetPin.numInputConnections==1 && targetChip!=this) targetChip.numConnectedInputs++;
+-		}
+-
+-		public void RemoveConnection(PinAddress sourcePinAddress, PinAddress targetPinAddress) =>
+-			DisconnectPins(GetSimPinFromAddress(sourcePinAddress),GetSimPinFromAddress(targetPinAddress));
+-
+-		internal void DisconnectPins(SimPin sourcePin,SimPin removeTargetPin)
+-		{
+-			var targetChip=removeTargetPin.parentChip==this ? null : removeTargetPin.parentChip;
++		public void RemoveConnection(PinAddress sourcePinAddress, PinAddress targetPinAddress)
++		{
++			SimPin sourcePin = GetSimPinFromAddress(sourcePinAddress);
++			(SimPin removeTargetPin, SimChip targetChip) = GetSimPinFromAddressWithChip(targetPinAddress);
+ 
+ 			// Remove first matching connection
+ 			for (int i = 0; i < sourcePin.ConnectedTargetPins.Length; i++)
+--- a/Assets/Scripts/Simulation/Simulator.cs
++++ b/Assets/Scripts/Simulation/Simulator.cs
+@@ -907,9 +907,8 @@
+ 		static readonly Dictionary<SimPin,int> degreeChanges = new();
+ 		static readonly HashSet<SimChip> retired = new();
+ 
+-		static SimulationRandom StageEdits(SimulationRandom random,out (SimPin source,SimPin target) singleWire)
+-		{
+-			singleWire=default;
++		static SimulationRandom StageEdits(SimulationRandom random)
++		{
+ 			void RequireDisconnected(SimPin pin,bool source)
+ 			{
+ 				int degree=source ? pin.ConnectedTargetPins.Length : pin.numInputConnections;
+@@ -991,22 +990,11 @@
+ 						stagedPorts[(owner,cmd.removePinID)]=null;
+ 						break;
+ 					default:
+-						bool only=EventPlan.LocalDrivers && edits.Count==1;
+-						var source=only ? owner.GetSimPinFromAddress(cmd.sourcePinAddress) : Endpoint(cmd.sourcePinAddress);
+-						var target=only ? owner.GetSimPinFromAddress(cmd.targetPinAddress) : Endpoint(cmd.targetPinAddress);
++						var source=Endpoint(cmd.sourcePinAddress);
++						var target=Endpoint(cmd.targetPinAddress);
+ 						if(source.Width!=target.Width || source.isInput!=(source.parentChip==owner) ||
+ 						    target.isInput!=(target.parentChip!=owner))
+ 							throw new InvalidOperationException("Incompatible wire endpoints");
+-						// No preceding command can have replaced these pins, and
+-						// no subsequent command can consult staged degrees.
+-						if(only)
+-						{
+-							if(cmd.type==SimModifyCommand.ModificationType.RemoveConnection &&
+-							   Array.IndexOf(source.ConnectedTargetPins,target)<0)
+-								throw new InvalidOperationException("Missing wire in transaction");
+-							singleWire=(source,target);
+-							break;
+-						}
+ 						var pair=(source,target);
+ 						if(!stagedWires.TryGetValue(pair,out int count))
+ 							foreach(var destination in source.ConnectedTargetPins) if(destination==target) count++;
+@@ -1050,7 +1038,7 @@
+ 					// subsequent commands against the resulting graph and RNG state.
+ 					while(--remaining>0 && edits[^1].type!=SimModifyCommand.ModificationType.RefreshDependencies &&
+ 					      modificationQueue.TryDequeue(out var next)) edits.Add(next);
+-					random=StageEdits(random,out var singleWire);
++					random=StageEdits(random);
+ 					SimChip batch=null;
+ 					for(int i=0;i<edits.Count;i++)
+ 					{
+@@ -1083,7 +1071,7 @@
+ 							applied=true;
+ 							continue;
+ 						}
+-						ApplyModification(cmd,singleWire);
++						ApplyModification(cmd);
+ #if SIM_TEST || UNITY_EDITOR
+ 						EditFault?.Invoke();
+ #endif
+@@ -1111,7 +1099,7 @@
+ 			finally { ClearStaging(); }
+ 		}
+ 
+-		static void ApplyModification(SimModifyCommand cmd,(SimPin source,SimPin target) singleWire)
++		static void ApplyModification(SimModifyCommand cmd)
+ 		{
+ 			if (cmd.type == SimModifyCommand.ModificationType.Configure)
+ 			{
+@@ -1134,7 +1122,7 @@
+ 			if(cmd.type is SimModifyCommand.ModificationType.AddConnection or SimModifyCommand.ModificationType.RemoveConnection &&
+ 			   IsPrepared(cmd.modifyTarget) && Plan!=null &&
+ 			   Plan.TryWire(cmd.modifyTarget,cmd.sourcePinAddress,cmd.targetPinAddress,
+-			       cmd.type==SimModifyCommand.ModificationType.AddConnection,singleWire))
++			       cmd.type==SimModifyCommand.ModificationType.AddConnection))
+ 			{
+ 				cmd.modifyTarget.Template=null;
+ 				cmd.modifyTarget.Region=null;

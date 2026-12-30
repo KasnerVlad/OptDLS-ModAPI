@@ -79,6 +79,18 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-verifyDrivers145"))
+            {
+                VerifyLocalDrivers145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-driverBench145"))
+            {
+                DriverBench145(args.Contains("-profileDrivers"));
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-heldBank145"))
             {
                 HeldBank145();

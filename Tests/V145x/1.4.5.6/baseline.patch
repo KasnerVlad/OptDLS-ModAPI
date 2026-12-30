@@ -1,0 +1,165 @@
+--- /dev/null
++++ b/Assets/Scripts/Simulation/DriverChecks145.cs
+@@ -0,0 +1,78 @@
++#if SIM_TEST || UNITY_EDITOR
++using System;
++using System.Diagnostics;
++using System.IO;
++using DLS.Description;
++using DLS.Game;
++
++namespace DLS.Simulation
++{
++    internal sealed partial class EventPlan
++    {
++        internal static bool ProfileDrivers;
++        internal static long DriverRefresh,DriverReset,DriverBind,DriverPrefix;
++    }
++
++    public static partial class SimulationTests
++    {
++        static void DriverBench145(bool profile)
++        {
++            EventPlan.ProfileDrivers=profile;
++            Simulator.Model=PropagationModel.SimpleDLS;
++            Simulator.Native=Simulator.UseTables=false;
++            var c=new Circuit();
++            var x=c.Input();
++            var y=c.Input();
++            var gate=c.Gate("NAND",x);
++            c.Output(gate);
++            for(int i=0;i<4096;i++) c.Gate("NAND");
++            var target=new PinAddress(gate.PinOwnerID,library.GetChipDescription("NAND").InputPins[1].ID);
++            var desc=c.Description("driver edit");
++            using var log=new StreamWriter(folder+"/drivers145.csv");
++            log.WriteLine("run,tick,open,first,apply,step,total,ordered,executed,copied,passes,binds,refresh,reset,bind,prefix,bytes,hash,metadata,pcg,draws");
++            for(int run=-3;run<31;run++)
++            {
++                Simulator.Reset(619);
++                long start=Stopwatch.GetTimestamp();
++                var root=Simulator.BuildSimChip(desc,library);
++                var audio=new SimAudio();
++                long opened=Stopwatch.GetTimestamp();
++                Simulator.RunSimulationStep(root,null,audio);
++                long first=Stopwatch.GetTimestamp()-opened;
++                Simulator.RunSimulationStep(root,null,audio);
++                for(int t=37;t<=45;t++)
++                {
++                    var plan=Simulator.Plan;
++                    long ordered=Simulator.OrderedChildren,executed=plan.Executed,copies=plan.OrderCopies;
++                    int passes=plan.OrderPasses,binds=plan.MixedBinds;
++                    switch(t)
++                    {
++                        case 37: Simulator.AddConnection(root,y,target); Simulator.RemoveConnection(root,y,target); break;
++                        case 39: Simulator.AddConnection(root,y,target); break;
++                        case 40: Simulator.AddConnection(root,x,target); break;
++                        case 41: Simulator.RemoveConnection(root,y,target); break;
++                        case 42: Simulator.RemoveConnection(root,x,target); break;
++                        case 43: Simulator.AddPin(root,987654,false,1); break;
++                        case 44: Simulator.RemovePin(root,987654); break;
++                    }
++                    root.InputPins[0].State=(uint)(t&1);
++                    root.InputPins[1].State=t%3==0 ? 0xffff0000u : (uint)(t/2&1);
++                    EventPlan.DriverRefresh=EventPlan.DriverReset=EventPlan.DriverBind=EventPlan.DriverPrefix=0;
++                    long alloc=GC.GetAllocatedBytesForCurrentThread();
++                    long before=Stopwatch.GetTimestamp();
++                    Simulator.ApplyModifications();
++                    long applied=Stopwatch.GetTimestamp();
++                    if(t<45) Simulator.RunSimulationStep(root,null,audio);
++                    else for(int left=128;left>0;) left-=Simulator.RunBatch(root,null,audio,left);
++                    long end=Stopwatch.GetTimestamp();
++                    long bytes=AllocatedSince(alloc);
++                    Check(plan==Simulator.Plan,"lost plan");
++                    if(run>=0) log.WriteLine($"{run},{t},{opened-start},{first},{applied-before},{end-applied},{end-before},{Simulator.OrderedChildren-ordered},{plan.Executed-executed},{plan.OrderCopies-copies},{plan.OrderPasses-passes},{plan.MixedBinds-binds},{EventPlan.DriverRefresh},{EventPlan.DriverReset},{EventPlan.DriverBind},{EventPlan.DriverPrefix},{bytes},{Digest(root,1):x16},{OrderMetadata(root,1):x16},{Simulator.Pcg},{Simulator.rng.draws}");
++                }
++            }
++            Simulator.Reset();
++            EventPlan.ProfileDrivers=false;
++        }
++    }
++}
++#endif
+--- /dev/null
++++ b/Assets/Scripts/Simulation/DriverChecks145.cs.meta
+@@ -0,0 +1,2 @@
++fileFormatVersion: 2
++guid: 76135c674a5f42e1bf74a0c6d709ba17
+--- a/Assets/Scripts/Simulation/EventPlan.cs
++++ b/Assets/Scripts/Simulation/EventPlan.cs
+@@ -418,11 +418,23 @@
+                 for(int i=0;i<codeCount;i++) code[i].TimerId=timerRanks[i]=i;
+                 order=new LocalOrder(this);
+             }
++#if SIM_TEST || UNITY_EDITOR
++            long start=ProfileDrivers ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
++#endif
+             current.MarkPrefix(codeCount);
+             if(!next.Empty) next.MarkPrefix(0);
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverPrefix+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
++#endif
+             calendar.Clear();
+             BindSignals();
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) start=System.Diagnostics.Stopwatch.GetTimestamp();
++#endif
+             BindBuses();
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverBind+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
++#endif
+             CompileTransfers(true);
+             BindMixed();
+         }
+--- a/Assets/Scripts/Simulation/IndependentWires.cs
++++ b/Assets/Scripts/Simulation/IndependentWires.cs
+@@ -120,6 +120,9 @@
+ 
+         void ResetStableWires(bool ordered=false)
+         {
++#if SIM_TEST || UNITY_EDITOR
++            long start=ProfileDrivers ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
++#endif
+             readyChildren?.ForgetEndpoints();
+             inputPorts=outputPorts=null;
+             fixedPeers=null;
+@@ -129,6 +132,9 @@
+             canCheckWires=ordered;
+             wireOrder=WireOrder.Unknown;
+             pendingEdit=StableEdit.None;
++#if SIM_TEST || UNITY_EDITOR
++            if(ProfileDrivers) DriverReset+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
++#endif
+         }
+ 
+         // An order request with no stable edit is a mandatory traversal.
+--- a/Assets/Scripts/Simulation/LocalEdits.cs
++++ b/Assets/Scripts/Simulation/LocalEdits.cs
+@@ -974,7 +974,13 @@
+             {
+                 var affected=new HashSet<SimPin> { source };
+                 target.CollectSources(affected);
++#if SIM_TEST || UNITY_EDITOR
++                long start=ProfileDrivers ? System.Diagnostics.Stopwatch.GetTimestamp() : 0;
++#endif
+                 RefreshConflictDrivers(affected);
++#if SIM_TEST || UNITY_EDITOR
++                if(ProfileDrivers) DriverRefresh+=System.Diagnostics.Stopwatch.GetTimestamp()-start;
++#endif
+             }
+             if(self || order!=null) InvalidateOrder();
+             RememberWork(producer);
+--- a/Assets/Scripts/Simulation/SimulationTests.cs
++++ b/Assets/Scripts/Simulation/SimulationTests.cs
+@@ -79,6 +79,12 @@
+                 Debug.Log("SIM_TEST_OK");
+                 return;
+             }
++            if(args.Contains("-driverBench145"))
++            {
++                DriverBench145(args.Contains("-profileDrivers"));
++                Debug.Log("SIM_TEST_OK");
++                return;
++            }
+             if(args.Contains("-heldBank145"))
+             {
+                 HeldBank145();

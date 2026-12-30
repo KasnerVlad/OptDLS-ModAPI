@@ -902,7 +902,8 @@ namespace DLS.Simulation
             return true;
         }
 
-        internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding)
+        internal bool TryWire(SimChip chip,PinAddress from,PinAddress to,bool adding,
+            (SimPin source,SimPin target) singleWire=default)
         {
             bool Reject(string reason) { EditFallback=reason; return false; }
             if(LocalEnabled && snapshot && single==null)
@@ -942,18 +943,20 @@ namespace DLS.Simulation
             if(!LocalEnabled || snapshot || Graph==null || chip!=root ||
                codeCount<2 || !code[0].Boundary)
                 return Reject("order, snapshot, opaque or collapsed root");
-            var source=chip.GetSimPinFromAddressWithChip(from).pin;
-            var target=chip.GetSimPinFromAddressWithChip(to).pin;
+            var source=singleWire.source??chip.GetSimPinFromAddress(from);
+            var target=singleWire.target??chip.GetSimPinFromAddress(to);
             var producer=SourceOperation(source);
             var consumer=code[target.Consumer];
             bool self=source.parentChip==target.parentChip && source.parentChip!=root;
             bool nested=producer.Boundary && source.parentChip!=root || consumer.Boundary && target.parentChip!=root;
             var writers=nested?Writers(producer,source):null;
-            if(!adding && !source.ConnectedTargetPins.Contains(target)) return Reject("missing route");
+            if(!adding && singleWire.source==null && !source.ConnectedTargetPins.Contains(target)) return Reject("missing route");
             int before=target.numInputConnections;
+            bool transition=before>(adding ? 0 : 1);
+            string fallback=transition ? DriverOrderFallback(source,target,producer,consumer,adding) : null;
             Graph.Visited=Graph.Changed=0;
-            if(adding) chip.AddConnection(from,to);
-            else chip.RemoveConnection(from,to);
+            if(adding) chip.ConnectPins(source,target);
+            else chip.DisconnectPins(source,target);
             if(target.numInputConnections==before) return Reject("rejected route");
             if(nested)
             {
@@ -970,7 +973,14 @@ namespace DLS.Simulation
             }
             // A transition to or from multiple drivers changes the scheduled
             // delivery set. Existing logic blocks, RAM and pin objects survive.
-            if(before>1 || target.numInputConnections>1)
+            if(transition && fallback==null)
+            {
+                UpdateDriverBus(source,target,producer,consumer,adding,before);
+                LocalChanges++;
+                EditFallback=null;
+                return true;
+            }
+            if(transition)
             {
                 var affected=new HashSet<SimPin> { source };
                 target.CollectSources(affected);
@@ -982,7 +992,7 @@ namespace DLS.Simulation
             TrackStableWire(source,target,producer,consumer,adding);
             if(pendingEdit==StableEdit.None || Mixed!=null && !Mixed.TryWire(source,target,adding)) InvalidateMixed();
             LocalChanges++;
-            EditFallback=null;
+            EditFallback=fallback;
             return true;
         }
     }
