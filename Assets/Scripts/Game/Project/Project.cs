@@ -65,6 +65,13 @@ namespace DLS.Game
 		static readonly bool BackgroundEdits = Array.IndexOf(Environment.GetCommandLineArgs(),"-syncEdits")<0;
 #if SIM_TEST || UNITY_EDITOR
 		internal Action EditBarrier;
+		internal Action<long> SharedPublished;
+		internal long SharedStepTicks;
+		internal void RequestSharedStep()
+		{
+			publicationRequested = true;
+			advanceSingleSimStep = true;
+		}
 		internal int MergedEditBatches;
 		internal long MergedInputFrames;
 		internal long EditPreparationTicks,EditCommitTicks,EditViewTicks,EditWorkerBytes;
@@ -340,9 +347,7 @@ namespace DLS.Game
 			}
 			else
 			{
-				Saver.SaveChip(saveChipDescription, description.ProjectName);
-
-				chipLibrary.NotifyChipSaved(saveChipDescription);
+				SaveLibraryChip(saveChipDescription, saveMode == SaveMode.Normal && !CanEditViewedChip);
 				bool isNewChip = !ChipHasBeenSavedBefore || saveMode is SaveMode.SaveAs;
 
 				// New chips are automatically starred
@@ -357,6 +362,28 @@ namespace DLS.Game
 			ViewedChip.NotifySaved(saveChipDescription);
 			SearchPopup.AddRecentChip(saveChipDescription.Name);
 			CameraController.NotifyChipNameChanged(saveChipDescription.Name);
+		}
+
+#if SIM_TEST || UNITY_EDITOR
+		internal long SharedSaved, SharedIndexed;
+#endif
+
+		// Save the library entry before publishing its replacement. A nested
+		// definition can have several placements outside the visible path.
+		// Keep unsaved edits on the active root, including its placement order.
+		internal void SaveLibraryChip(ChipDescription chip, bool refreshParents)
+		{
+			Synchronize();
+			Saver.SaveChip(chip, description.ProjectName);
+#if SIM_TEST || UNITY_EDITOR
+			SharedSaved = Stopwatch.GetTimestamp();
+#endif
+			var affected = refreshParents && !IsOpening ? AffectedPlacements(editModeChip, chip.Name) : null;
+			chipLibrary.NotifyChipSaved(chip);
+#if SIM_TEST || UNITY_EDITOR
+			SharedIndexed = Stopwatch.GetTimestamp();
+#endif
+			if (affected != null) RefreshDependencies(editModeChip, affected);
 		}
 
 		public bool ActiveChipHasUnsavedChanges()
@@ -610,10 +637,13 @@ namespace DLS.Game
 		{
 			if(affected.Length==0) return;
 			Synchronize();
-			if(BackgroundEdits && simThreadActive && owner==editModeChip &&
+			if(simThreadActive && owner==editModeChip &&
 			   Simulator.IsPrepared(owner.SimChip) && Simulator.Plan?.CanRefreshDependencies==true)
 			{
 				Simulator.RefreshDependencies(owner.SimChip,chipLibrary,affected);
+				// The same indexed placements are valid on the UI thread. A full
+				// rebuild here would serialize every unrelated editor element.
+				if(!BackgroundEdits) Simulator.ApplyModifications();
 				owner.EditVersion++;
 				publicationRequested=true;
 				return;
@@ -862,7 +892,13 @@ namespace DLS.Game
 						Monitor.Exit(Boundary);
 						try
 						{
+#if SIM_TEST || UNITY_EDITOR
+							long begin = SharedPublished == null ? 0 : Stopwatch.GetTimestamp();
+#endif
 							completed = Simulator.RunBatch(root, null, audio, count, ref synchronousRequests);
+#if SIM_TEST || UNITY_EDITOR
+							if (SharedPublished != null) SharedStepTicks = Stopwatch.GetTimestamp() - begin;
+#endif
 						}
 						finally
 						{
@@ -875,6 +911,9 @@ namespace DLS.Game
 						else { simPausedSingleStepCounter = 0; budget.Complete(completed); }
 						stats.Add(now, completed, timer.Elapsed.TotalSeconds-now);
 						if (publicationRequested && !Simulator.PendingEdits) PublishView();
+#if SIM_TEST || UNITY_EDITOR
+						if (single) SharedPublished?.Invoke(Stopwatch.GetTimestamp());
+#endif
 					}
 					catch (Exception e)
 					{

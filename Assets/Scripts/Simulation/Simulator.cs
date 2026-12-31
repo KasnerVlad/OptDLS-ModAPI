@@ -320,8 +320,21 @@ namespace DLS.Simulation
 			{
 				if (DenseReference || !needsOrderPass || !Plan.TryStableWireTick())
 				{
-					bool reordered = StepOrdered(rootSimChip,needsOrderPass);
-					Plan?.AfterOrderPass(reordered);
+#if SIM_TEST || UNITY_EDITOR
+                    long begin = ProfileShared ? Stopwatch.GetTimestamp() : 0;
+#endif
+                    bool reordered = StepOrdered(rootSimChip,needsOrderPass);
+#if SIM_TEST || UNITY_EDITOR
+                    long boundary = ProfileShared ? Stopwatch.GetTimestamp() : 0;
+#endif
+                    Plan?.AfterOrderPass(reordered);
+#if SIM_TEST || UNITY_EDITOR
+                    if(ProfileShared)
+                    {
+                        SharedOrderTicks = boundary - begin;
+                        SharedBindTicks = Stopwatch.GetTimestamp() - boundary;
+                    }
+#endif
 				}
 			}
 			else Plan.Tick(frozen);
@@ -352,6 +365,8 @@ namespace DLS.Simulation
 		// original depth-first traversal, including the reversed local order.
 #if SIM_TEST || UNITY_EDITOR
 		internal static long OrderedChildren;
+        internal static bool ProfileShared;
+        internal static long SharedOrderTicks, SharedBindTicks;
 #endif
 		static bool StepOrdered(SimChip root,bool reorder)
 		{
@@ -1119,6 +1134,7 @@ namespace DLS.Simulation
 				Plan?.RefreshConfiguration(cmd.modifyTarget);
 				return;
 			}
+			if(Model==PropagationModel.Snapshot) Plan?.DropSharedSchedule();
 			bool prepared=IsPrepared(cmd.modifyTarget) && Plan!=null && EventPlan.LocalEnabled;
 			if(cmd.type is SimModifyCommand.ModificationType.AddPin or SimModifyCommand.ModificationType.RemovePin &&
 			   prepared && Plan.TryPort(cmd.modifyTarget,cmd.simPinToAdd,cmd.removePinID,needsOrderPass,out bool input))

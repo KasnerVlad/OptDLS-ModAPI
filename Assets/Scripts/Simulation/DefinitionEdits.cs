@@ -10,6 +10,246 @@ namespace DLS.Simulation
         internal static bool RelinkDefinitions=Array.IndexOf(Environment.GetCommandLineArgs(),"-rebuildDefinitions")<0;
         internal int RelinkedAdditions, RelinkedPorts, RelinkedWires, RelinkedRemovals, RelinkedInstances, RelinkedDefinitions;
 
+        internal static bool SharedOrder=Array.IndexOf(Environment.GetCommandLineArgs(),"-orderedDefinitions")<0;
+
+        // A boundary-only hierarchy has no peer edges: all children are ready
+        // at entry. The public order still rotates and every connected pin
+        // still receives a timestamp, even when its value does not change.
+        // Collect these obligations during the existing full order pass.
+        sealed class SharedSchedule
+        {
+            internal readonly List<SimChip> Rotations=new();
+            internal readonly List<SimPin> Receivers=new();
+
+            internal bool Include(Op op,bool snapshot=false)
+            {
+                if(op.Resolve!=null || op.DrawBefore || op.RequiresTick || op.Chip.numInputsReady!=0) return false;
+                if(snapshot && !op.Boundary && !op.Stage) return false;
+                if(op.Boundary)
+                {
+                    if(!snapshot && !op.ExitBoundary && op.Chip.SubChips.Length>1) Rotations.Add(op.Chip);
+                }
+                else if(!IndependentCandidate(op) && !(op.Chip.ChipType==ChipType.dev_Ram_8Bit &&
+                    op.Chip.IsBuiltin && !op.RequiresTick && op.Native==null && op.Region==null)) return false;
+                foreach(var source in op.Write)
+                foreach(var pin in source.ConnectedTargetPins)
+                {
+                    // Child entry/exit indices are final before SetRank updates pin consumers.
+                    var scope=source.isInput ? op.Chip : op.Chip.Parent;
+                    if(pin.numInputConnections!=1 || source.Width!=pin.Width ||
+                       scope!=(pin.isInput ? pin.parentChip.Parent : pin.parentChip) ||
+                       !source.isInput && pin.isInput) return false;
+                    if(!snapshot) Receivers.Add(pin);
+                }
+                return true;
+            }
+        }
+
+        SharedSchedule sharedSchedule;
+        bool sharedPending,sharedActive;
+        internal object SharedViewKey(SimChip chip) => sharedActive && chip==root ? sharedSchedule : null;
+
+        internal void DropSharedSchedule()
+        {
+            sharedSchedule=null;
+            sharedPending=sharedActive=false;
+        }
+
+        // Snapshot has a read barrier before stage outputs are delivered.
+        // Here no output can reach another stage: input edges descend the
+        // hierarchy and output edges only ascend. Forwarding along a boundary
+        // is therefore independent of every other stage's sampled values.
+        void SendShared(SimPin source)
+        {
+            if(source.Sent && source.SentValue==source.State) return;
+            source.Sent=true;
+            source.SentValue=source.State;
+            foreach(var target in source.ConnectedTargetPins)
+            {
+                Links++;
+                uint old=target.State;
+                target.Copy(source);
+                if(old==target.State) continue;
+                if(code[target.Consumer].Stage) current.Mark(target.Consumer);
+                else SendShared(target);
+            }
+        }
+
+        // The certificate excludes extensions, resolvers, combinational
+        // primitives, tail pages, deferred writes and keyboard sampling.
+        void SharedSnapshotTick(bool frozen)
+        {
+            if(!frozen)
+            {
+                for(int i=0;i<external.Length;i++)
+                {
+                    var pin=root.InputPins[i];
+                    if(external[i]==pin.State) continue;
+                    external[i]=pin.State;
+                    SendShared(pin);
+                }
+            }
+            if(period!=Simulator.stepsPerClockTransition)
+            {
+                period=Simulator.stepsPerClockTransition;
+                foreach(var clock in clocks) current.Mark(clock.Rank);
+            }
+            long now=Simulator.simulationFrame;
+#if SIM_TEST || UNITY_EDITOR
+            int scheduled=calendar.Count;
+#endif
+            calendar.Wake(now,current);
+#if SIM_TEST || UNITY_EDITOR
+            OrderedTimerWakes+=scheduled-calendar.Count;
+            SharedTicks++;
+#endif
+            if(current.Empty) QuietTicks++;
+            while(!current.Empty)
+            {
+                int chunk=current.FirstChunk();
+                Partial++;
+                do
+                {
+                    var op=code[current.Take(chunk)];
+                    Executed++;
+                    if(op.Stage)
+                    {
+                        Simulator.ProcessBuiltinChip(op.Chip);
+                        if(op.Chip.ChipType==ChipType.Pulse) ScheduleTimer(op,op.Chip.PulseDue);
+                        if(op.Chip.ChipType==ChipType.Clock)
+                        {
+                            long delta=period>0 ? period-now%period : long.MaxValue;
+                            ScheduleTimer(op,period<=0 || now>long.MaxValue-delta ? -1 : now+delta);
+                        }
+                    }
+                    foreach(var pin in op.Write) SendShared(pin);
+                } while(current.Pending(chunk));
+            }
+        }
+#if SIM_TEST || UNITY_EDITOR
+        internal long SharedTicks,SharedCopies,SharedStamps,SharedChecks;
+        internal string SharedFallback;
+#endif
+        bool TrySharedStep()
+        {
+            if(!sharedPending || sharedSchedule==null || !SharedOrder || !StableWires) return false;
+            sharedPending=false;
+            Tick();
+            foreach(var owner in sharedSchedule.Rotations)
+            {
+                var list=owner.SubChips;
+                var first=list[0];
+                Array.Copy(list,1,list,0,list.Length-1);
+                list[^1]=first;
+#if SIM_TEST || UNITY_EDITOR
+                SharedCopies+=list.Length;
+#endif
+            }
+            foreach(var target in sharedSchedule.Receivers) Stamp(target);
+            reindexChildren=true;
+#if SIM_TEST || UNITY_EDITOR
+            SharedTicks++;
+            SharedStamps+=sharedSchedule.Receivers.Count;
+#endif
+            return true;
+        }
+
+        // Match the live endpoints, not just pin numbers. Each old receiver
+        // must have exactly one new source in the same owner. A boundary
+        // input can only trace back to root inputs in this schedule, so no
+        // graph row, driver draw, phase, deadline or subscriber rank changes.
+        string SharedRefusal(List<(SimChip owner,SimChip parent,Definition next,DefinitionDelta delta)> instances)
+        {
+            if(!SharedOrder || !StableWires) return "disabled";
+            if(sharedSchedule==null || !snapshot && !canCheckWires || pendingEdit!=StableEdit.None ||
+               order!=null || rebuildOrder || routes!=null || journal==null ||
+               Simulator.needsOrderPass && !sharedPending && !snapshot) return "unproven hierarchy";
+            int changes=0;
+            foreach(var (owner,_,_,delta) in instances)
+            {
+                if(delta.Ports || delta.Removed.Count!=0 || delta.Inserted.Count!=0)
+                    return "layout or placement";
+                if(delta.Drop.Count==0 && delta.Add.Count==0) continue;
+                if(owner==root || delta.Drop.Count!=delta.Add.Count) return "receiver set";
+                var targets=new HashSet<SimPin>();
+                bool Match(WireDescription wire,bool old)
+                {
+                    var source=owner.GetSimPinFromAddress(wire.SourcePinAddress);
+                    var target=owner.GetSimPinFromAddress(wire.TargetPinAddress);
+#if SIM_TEST || UNITY_EDITOR
+                    SharedChecks++;
+#endif
+                    if(source.parentChip!=owner || !source.isInput || !target.isInput ||
+                       target.parentChip.Parent!=owner || target.numInputConnections!=1 ||
+                       target.Width!=source.Width || code[target.Consumer].Boundary ||
+                       owner.Entry>=target.Consumer || target.Driver!=null) return false;
+                    return old ? target.Sources==source && targets.Add(target) : targets.Remove(target);
+                }
+                foreach(var wire in delta.Drop) if(!Match(wire,true)) return "old driver";
+                foreach(var wire in delta.Add) if(!Match(wire,false)) return "new driver";
+                changes+=delta.Add.Count;
+            }
+            return changes==0 ? "no source edits" : null;
+        }
+
+        void RelinkSources(List<(SimChip owner,SimChip parent,Definition next,DefinitionDelta delta)> instances,
+            bool dependencies)
+        {
+            foreach(var (owner,_,nextDefinition,delta) in instances)
+            {
+                owner.Template=owner==root && dependencies ? null : nextDefinition;
+                foreach(var wire in delta.Drop)
+                {
+                    var source=owner.GetSimPinFromAddress(wire.SourcePinAddress);
+                    var target=owner.GetSimPinFromAddress(wire.TargetPinAddress);
+                    uint sample=target.State;
+                    owner.DisconnectPins(source,target);
+                    if(snapshot)
+                    {
+                        // The stage keeps its last sample until the new writer
+                        // delivers. Do not expose a transient disconnected pin.
+                        target.State=sample;
+                        source.Sent=false;
+                    }
+                    else PatchBatch(source,target,false);
+                }
+                foreach(var wire in delta.Add)
+                {
+                    var source=owner.GetSimPinFromAddress(wire.SourcePinAddress);
+                    var target=owner.GetSimPinFromAddress(wire.TargetPinAddress);
+                    owner.ConnectPins(source,target);
+                    if(snapshot) target.SnapshotSource=source;
+                    else PatchBatch(source,target,true);
+                    // BeginScheduleEdit already discarded compiled routes.
+                    // A larger fan-out may exceed the old fork stack.
+                    source.Through=false;
+                    source.Sent=false;
+                    RememberWork(code[owner.Entry]);
+                    RememberWork(code[target.Consumer]);
+                    current.Mark(owner.Entry);
+                    current.Mark(target.Consumer);
+                }
+                RelinkedWires+=delta.Drop.Count+delta.Add.Count;
+            }
+            LocalChanges+=RelinkedWires;
+            sharedActive=true;
+            sharedPending=!snapshot;
+            // Hierarchical Snapshot batches own flattened source ranges.
+            // They cannot reuse the per-gate patcher for SimpleDLS.
+            if(snapshot) InvalidateMixed();
+
+            // Nodes in the batch plan can have different ranks. TryWire
+            // checks those independently; never keep a half-patched batch.
+            void PatchBatch(SimPin source,SimPin target,bool add)
+            {
+                if(Mixed!=null && !Mixed.TryWire(source,target,add))
+                {
+                    InvalidateMixed();
+                    mixedPending=true;
+                }
+            }
+        }
+
         // Resolve a definition pair once. The same difference applies at
         // every placement, even when SimpleDLS has permuted its children.
         sealed class DefinitionDelta
@@ -338,6 +578,37 @@ namespace DLS.Simulation
             {
                 if(!Inspect(root,updated)) return Reject("definition layout or execution boundary changed");
                 foreach(var (owner,_,_,_) in instances) EditTransaction.Current?.Save(owner);
+                string refusal=SharedRefusal(instances);
+#if SIM_TEST || UNITY_EDITOR
+                SharedFallback=refusal;
+#endif
+                if(refusal==null) RelinkSources(instances,dependencies!=null);
+                else if(!ApplyGeneral()) return false;
+                EditTransaction.Current?.CheckRevision();
+#if SIM_TEST || UNITY_EDITOR
+                ComparedPlacements=differences.Values.Sum(d=>d.Examined);
+                Simulator.EditFault?.Invoke();
+#endif
+                if(staged==null && random!=null) Simulator.rng.CopyFrom(random);
+                RelinkedDefinitions=differences.Count;
+                RelinkedInstances=instances.Count;
+                RelinkedRemovals=removed.Count;
+                RelinkedAdditions=sections.Count;
+                LocalChanges+=removed.Count+sections.Count+RelinkedPorts;
+                SectionsRemoved+=removed.Count;
+                SectionsAdded+=sections.Count;
+                if(refusal!=null && removed.Count+sections.Count+RelinkedWires+RelinkedPorts!=0) InvalidateMixed();
+                EditFallback=null;
+                return true;
+            }
+            finally
+            {
+                foreach(var (_,section) in sections) section.Dispose();
+            }
+
+            bool ApplyGeneral()
+            {
+                if(snapshot) DropSharedSchedule();
                 foreach(var (_,section) in sections) IncludeCallbacks(section);
                 if(!snapshot && (order!=null || sections.Any(s=>s.section.order!=null))) InvalidateOrder();
                 var writers=new HashSet<Op>();
@@ -517,26 +788,7 @@ namespace DLS.Simulation
                     ResetStableWires();
                     LocalChanges+=RelinkedWires;
                 }
-                EditTransaction.Current?.CheckRevision();
-#if SIM_TEST || UNITY_EDITOR
-                ComparedPlacements=differences.Values.Sum(d=>d.Examined);
-                Simulator.EditFault?.Invoke();
-#endif
-                if(staged==null && random!=null) Simulator.rng.CopyFrom(random);
-                RelinkedDefinitions=differences.Count;
-                RelinkedInstances=instances.Count;
-                RelinkedRemovals=removed.Count;
-                RelinkedAdditions=sections.Count;
-                LocalChanges+=removed.Count+sections.Count+RelinkedPorts;
-                SectionsRemoved+=removed.Count;
-                SectionsAdded+=sections.Count;
-                if(removed.Count+sections.Count+RelinkedWires+RelinkedPorts!=0) InvalidateMixed();
-                EditFallback=null;
                 return true;
-            }
-            finally
-            {
-                foreach(var (_,section) in sections) section.Dispose();
             }
         }
 

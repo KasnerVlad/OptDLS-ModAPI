@@ -264,11 +264,13 @@ namespace DLS.Game
 				group.Add(chip,nextPlacement++);
 			}
 			Elements.Add(element);
+			sharedView = null;
 			elementsModifiedSinceLastArrayUpdate = true;
 		}
 
 		void RemoveElement(IMoveable element)
 		{
+			sharedView = null;
 			elementsModifiedSinceLastArrayUpdate = true;
 			bool success = Elements.Remove(element);
 			if(success && element is SubChipInstance chip)
@@ -486,6 +488,54 @@ namespace DLS.Game
 			return false;
 		}
 
+		// The certified source swap preserves the entire root interface.
+		// Resolve the visible pins once. Keep reading the live values, colours
+		// and player input on every publication. Displays and bus colours use
+		// the general visitor. A different schedule cannot reuse these pins.
+		sealed class SharedView
+		{
+			internal readonly object Key;
+			readonly List<(PinInstance view, SimPin live)> pins = new();
+			readonly List<(DevPinInstance view, SimPin live, PinInstance colour)> ports = new();
+			readonly bool supported;
+
+			internal SharedView(object key, DevChipInstance dev, SimChip root)
+			{
+				Key = key;
+				foreach (var element in dev.Elements)
+				{
+					if (element is DevPinInstance port)
+					{
+						var pin = root.GetSimPinFromAddress(port.Pin.Address);
+						var source = port.IsInputPin || pin.latestSourceID == -1 ? null : dev.TryFindPinFromSimPinSource(root, pin);
+						ports.Add((port, pin, source));
+					}
+					else if (element is SubChipInstance chip)
+					{
+						if (chip.Displays.Count != 0 || ChipTypeHelper.IsBusOriginType(chip.ChipType)) return;
+						foreach (var pin in chip.OutputPins) pins.Add((pin, root.GetSimPinFromAddress(pin.Address)));
+					}
+				}
+				supported = true;
+			}
+
+			internal bool Publish(bool updateInputs)
+			{
+				if (!supported) return false;
+				foreach (var (view, live, colour) in ports)
+				{
+					view.Pin.State = view.IsInputPin && !updateInputs ? view.Pin.PlayerInputState : live.State;
+					if (view.IsInputPin || live.latestSourceID == -1) continue;
+					if (colour == null) return false;
+					view.Pin.Colour = colour.Colour;
+				}
+				foreach (var (view, live) in pins) view.State = live.State;
+				return true;
+			}
+		}
+
+		SharedView sharedView;
+
 		// Update the currently viewed chip from the state of the corresponding simChip.
 		// Optionally don't set input pins since player controls these (at least when editing a chip, rather than viewing it)
 		public long PublishedTick { get; private set; }
@@ -498,6 +548,13 @@ namespace DLS.Game
 			PublishedRevision = Simulator.Revision;
 			try
 			{
+				var key = Simulator.Plan?.SharedViewKey(simChip);
+				if (key == null) sharedView = null;
+				else
+				{
+					if (sharedView?.Key != key) sharedView = new SharedView(key, this, simChip);
+					if (sharedView.Publish(updateInputPins)) return;
+				}
 				foreach (IMoveable element in Elements)
 				{
 					if (element is DevPinInstance devPin)

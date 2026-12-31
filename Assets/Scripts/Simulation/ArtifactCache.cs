@@ -37,11 +37,80 @@ namespace DLS.Simulation
         static object Dependencies(ChipDescription d,Definition[] children) =>
             d.SubChips.Select((child,i)=>new { instanceID=child.ID, name=child.Name, childGraphHash=children[i].Hash }).ToArray();
 
+        // Preserve the existing canonical JSON byte stream. During a
+        // dependency edit every ancestor needs a new graph hash, but it
+        // doesn't need a second sorted copy of its entire token tree.
+        static void WriteSorted(JsonTextWriter writer,JToken token)
+        {
+            if(token is JObject obj)
+            {
+                writer.WriteStartObject();
+                foreach(var p in obj.Properties().OrderBy(p=>p.Name,StringComparer.Ordinal))
+                {
+                    writer.WritePropertyName(p.Name);
+                    WriteSorted(writer,p.Value);
+                }
+                writer.WriteEndObject();
+            }
+            else if(token is JArray array)
+            {
+                writer.WriteStartArray();
+                foreach(var item in array) WriteSorted(writer,item);
+                writer.WriteEndArray();
+            }
+            else token.WriteTo(writer);
+        }
+
         internal static string Graph(ChipDescription d, Definition[] children, out string source)
         {
-            source=Hash(JObject.Parse(Serializer.SerializeChipDescription(d)));
-            return Hash(new object[]{source,Dependencies(d,children)});
+#if SIM_TEST || UNITY_EDITOR
+            if (MeasureLegacyGraph)
+            {
+                source=Hash(JObject.Parse(Serializer.SerializeChipDescription(d)));
+                return Hash(new object[]{source,Dependencies(d,children)});
+            }
+#endif
+            using var sha=SHA256.Create();
+            using var buffer=new StringWriter(CultureInfo.InvariantCulture);
+            string Finish() => BitConverter.ToString(sha.ComputeHash(Encoding.UTF8.GetBytes(buffer.ToString())))
+                .Replace("-","").ToLowerInvariant();
+            using(var writer=new JsonTextWriter(buffer){CloseOutput=false})
+                WriteSorted(writer,JObject.Parse(Serializer.SerializeChipDescription(d)));
+            source=Finish();
+            buffer.GetStringBuilder().Clear();
+            using(var writer=new JsonTextWriter(buffer){CloseOutput=false})
+            {
+                writer.WriteStartArray();
+                writer.WriteValue(source);
+                writer.WriteStartArray();
+                for(int i=0;i<children.Length;i++)
+                {
+                    // Dependencies() in ordinal property order.
+                    writer.WriteStartObject();
+                    writer.WritePropertyName("childGraphHash");
+                    writer.WriteValue(children[i].Hash);
+                    writer.WritePropertyName("instanceID");
+                    writer.WriteValue(d.SubChips[i].ID);
+                    writer.WritePropertyName("name");
+                    writer.WriteValue(d.SubChips[i].Name);
+                    writer.WriteEndObject();
+                }
+                writer.WriteEndArray();
+                writer.WriteEndArray();
+            }
+            return Finish();
         }
+
+#if SIM_TEST || UNITY_EDITOR
+        internal static bool MeasureLegacyGraph;
+        internal static bool SameGraphKey(Definition def)
+        {
+            var d=def.Source;
+            string next=Graph(d,def.Children,out var source);
+            string old=Hash(JObject.Parse(Serializer.SerializeChipDescription(d)));
+            return source==old && next==Hash(new object[]{old,Dependencies(d,def.Children)});
+        }
+#endif
 
         // Hash the simulation-facing description directly. A visual change
         // such as moving a wire bend does not change an executable program.

@@ -1,0 +1,309 @@
+diff --git a/Assets/Scripts/Game/Project/Project.cs b/Assets/Scripts/Game/Project/Project.cs
+index 1e06c3f..cde2322 100644
+--- a/Assets/Scripts/Game/Project/Project.cs
++++ b/Assets/Scripts/Game/Project/Project.cs
+@@ -65,6 +65,13 @@ namespace DLS.Game
+ 		static readonly bool BackgroundEdits = Array.IndexOf(Environment.GetCommandLineArgs(),"-syncEdits")<0;
+ #if SIM_TEST || UNITY_EDITOR
+ 		internal Action EditBarrier;
++		internal Action<long> SharedPublished;
++		internal long SharedStepTicks;
++		internal void RequestSharedStep()
++		{
++			publicationRequested = true;
++			advanceSingleSimStep = true;
++		}
+ 		internal int MergedEditBatches;
+ 		internal long MergedInputFrames;
+ 		internal long EditPreparationTicks,EditCommitTicks,EditViewTicks,EditWorkerBytes;
+@@ -862,7 +869,13 @@ namespace DLS.Game
+ 						Monitor.Exit(Boundary);
+ 						try
+ 						{
++							#if SIM_TEST || UNITY_EDITOR
++							long begin = SharedPublished == null ? 0 : Stopwatch.GetTimestamp();
++#endif
+ 							completed = Simulator.RunBatch(root, null, audio, count, ref synchronousRequests);
++#if SIM_TEST || UNITY_EDITOR
++							if (SharedPublished != null) SharedStepTicks = Stopwatch.GetTimestamp() - begin;
++#endif
+ 						}
+ 						finally
+ 						{
+@@ -875,6 +888,9 @@ namespace DLS.Game
+ 						else { simPausedSingleStepCounter = 0; budget.Complete(completed); }
+ 						stats.Add(now, completed, timer.Elapsed.TotalSeconds-now);
+ 						if (publicationRequested && !Simulator.PendingEdits) PublishView();
++#if SIM_TEST || UNITY_EDITOR
++						if (single) SharedPublished?.Invoke(Stopwatch.GetTimestamp());
++#endif
+ 					}
+ 					catch (Exception e)
+ 					{
+diff --git a/Assets/Scripts/Simulation/SimulationTests.cs b/Assets/Scripts/Simulation/SimulationTests.cs
+index 51c5edd..9214578 100644
+--- a/Assets/Scripts/Simulation/SimulationTests.cs
++++ b/Assets/Scripts/Simulation/SimulationTests.cs
+@@ -85,6 +85,12 @@ namespace DLS.Simulation
+                 Debug.Log("SIM_TEST_OK");
+                 return;
+             }
++            if(args.Contains("-sharedBench145"))
++            {
++                SharedBench145(args);
++                Debug.Log("SIM_TEST_OK");
++                return;
++            }
+             if(args.Contains("-driverBench145"))
+             {
+                 DriverBench145(args.Contains("-profileDrivers"));
+diff --git a/Assets/Scripts/Simulation/Simulator.cs b/Assets/Scripts/Simulation/Simulator.cs
+index acb2846..41ada2d 100644
+--- a/Assets/Scripts/Simulation/Simulator.cs
++++ b/Assets/Scripts/Simulation/Simulator.cs
+@@ -320,8 +320,21 @@ namespace DLS.Simulation
+ 			{
+ 				if (DenseReference || !needsOrderPass || !Plan.TryStableWireTick())
+ 				{
+-					bool reordered = StepOrdered(rootSimChip,needsOrderPass);
+-					Plan?.AfterOrderPass(reordered);
++					#if SIM_TEST || UNITY_EDITOR
++                    long begin = ProfileShared ? Stopwatch.GetTimestamp() : 0;
++#endif
++                    bool reordered = StepOrdered(rootSimChip,needsOrderPass);
++#if SIM_TEST || UNITY_EDITOR
++                    long boundary = ProfileShared ? Stopwatch.GetTimestamp() : 0;
++#endif
++                    Plan?.AfterOrderPass(reordered);
++#if SIM_TEST || UNITY_EDITOR
++                    if(ProfileShared)
++                    {
++                        SharedOrderTicks = boundary - begin;
++                        SharedBindTicks = Stopwatch.GetTimestamp() - boundary;
++                    }
++#endif
+ 				}
+ 			}
+ 			else Plan.Tick(frozen);
+@@ -352,6 +365,8 @@ namespace DLS.Simulation
+ 		// original depth-first traversal, including the reversed local order.
+ #if SIM_TEST || UNITY_EDITOR
+ 		internal static long OrderedChildren;
++        internal static bool ProfileShared;
++        internal static long SharedOrderTicks, SharedBindTicks;
+ #endif
+ 		static bool StepOrdered(SimChip root,bool reorder)
+ 		{
+diff --git a/Assets/Scripts/Simulation/SharedChecks145.cs b/Assets/Scripts/Simulation/SharedChecks145.cs
+new file mode 100644
+index 0000000..0a837cc
+--- /dev/null
++++ b/Assets/Scripts/Simulation/SharedChecks145.cs
+@@ -0,0 +1,199 @@
++#if SIM_TEST || UNITY_EDITOR
++using System;
++using System.Diagnostics;
++using System.IO;
++using System.Linq;
++using System.Threading;
++using DLS.Description;
++using DLS.Game;
++using DLS.SaveSystem;
++
++namespace DLS.Simulation
++{
++    public static partial class SimulationTests
++    {
++        sealed class SharedBoard
++        {
++            internal readonly ChipDescription[] versions;
++            internal readonly ChipDescription host;
++            internal readonly ChipLibrary lib;
++            internal readonly int ram,clock,pulse;
++            internal const int Left=5001,Right=5002,Observer=5003,First=10;
++            internal SharedBoard(int padding,int size,bool ports,bool pure)
++            {
++                ChipDescription Leaf(bool changed)
++                {
++                    var c=new Circuit();
++                    var a=c.Input();
++                    var b=c.Input();
++                    c.Output(c.Gate("NAND",a,changed && !ports ? b : a));
++                    if(changed && ports) c.Input();
++                    if(!pure) c.Gate("CLOCK");
++                    return c.Description("shared leaf");
++                }
++                versions=new[]{Leaf(false),Leaf(true)};
++                ChipDescription Parent(string name)
++                {
++                    var c=new Circuit();
++                    var a=c.Input();
++                    var b=c.Input();
++                    var leaf=versions[0];
++                    c.Output(new PinAddress(First,leaf.OutputPins[0].ID));
++                    for(int i=0;i<size;i++)
++                    {
++                        c.Wire(a,new PinAddress(First+i,leaf.InputPins[0].ID));
++                        c.Wire(b,new PinAddress(First+i,leaf.InputPins[1].ID));
++                    }
++                    var d=c.Description(name);
++                    d.SubChips=Enumerable.Range(First,size).Select(id=>new SubChipDescription{ID=id,Name=leaf.Name}).ToArray();
++                    return d;
++                }
++                var left=Parent("left parent");
++                var right=Parent("right parent");
++                var sub=new Circuit();
++                sub.Output(sub.Gate("NAND",sub.Input()));
++                if(!pure) sub.Gate("CLOCK");
++                var watch=sub.Description("unrelated");
++                var board=new Circuit();
++                var x=board.Input();
++                var y=board.Input();
++                ram=board.Gate("dev.RAM-8").PinOwnerID;
++                var clk=board.Gate("CLOCK");
++                clock=clk.PinOwnerID;
++                var edge=board.Gate("PULSE",x);
++                pulse=edge.PinOwnerID;
++                foreach(int id in new[]{Left,Right})
++                {
++                    board.Wire(x,new PinAddress(id,left.InputPins[0].ID));
++                    board.Wire(y,new PinAddress(id,left.InputPins[1].ID));
++                    board.Output(new PinAddress(id,left.OutputPins[0].ID));
++                }
++                board.Wire(x,new PinAddress(Observer,watch.InputPins[0].ID));
++                board.Output(new PinAddress(Observer,watch.OutputPins[0].ID));
++                board.Output(clk);
++                board.Output(edge);
++                for(int i=0;i<padding;i++) board.Gate("NAND");
++                host=board.Description("shared host");
++                host.SubChips[2].InternalData=new uint[]{13,0,0};
++                host.SubChips=host.SubChips.Concat(new[]{
++                    new SubChipDescription{ID=Left,Name=left.Name},new SubChipDescription{ID=Right,Name=right.Name},
++                    new SubChipDescription{ID=Observer,Name=watch.Name}}).ToArray();
++                var chips=new[]{host,left,right,watch,versions[0]};
++                foreach(var d in chips.Append(versions[1]))
++                    for(int i=0;i<d.Wires.Length;i++) d.Wires[i].Points=new UnityEngine.Vector2[2];
++                lib=new ChipLibrary(chips,new[]{"CLOCK","dev.RAM-8","NAND","PULSE"}.Select(library.GetChipDescription).ToArray());
++            }
++        }
++
++        static void SharedBench145(string[] args)
++        {
++            int at=Array.IndexOf(args,"-sharedSamples");
++            int samples=at<0 ? 127 : int.Parse(args[at+1]);
++            bool large=args.Contains("-sharedLarge");
++            bool pure=args.Contains("-pureShared");
++            bool sync=args.Contains("-syncEdits");
++            Simulator.ProfileShared=args.Contains("-profileShared");
++            using var log=new StreamWriter(folder+"/shared145.csv"){AutoFlush=true};
++            log.WriteLine("model,size,padding,toggle,ports,trial,edit,save,index,submit,worker,commit,order,bind,step,view,total,ordered,executed,instances,wires,bytes,hash,metadata,pcg,draws,revision");
++            var previous=Project.ActiveProject;
++            bool native=Simulator.Native,lut=Simulator.UseTables,pack=Simulator.Pack;
++            if(pure) Simulator.Native=Simulator.UseTables=false;
++            try
++            {
++                foreach(var model in new[]{PropagationModel.SimpleDLS,PropagationModel.Snapshot})
++                foreach(int padding in large ? new[]{0} : new[]{4096,0,64})
++                foreach(bool toggle in large ? new[]{false} : new[]{false,true})
++                foreach(bool ports in large ? new[]{false,true} : new[]{false})
++                {
++                    int size=large ? 1024 : 1;
++                    var board=new SharedBoard(padding,size,ports,pure);
++                    var lib=board.lib;
++                    string path=Path.GetFullPath(Path.Combine(folder,"save-"+model+"-"+padding+"-"+toggle+"-"+ports));
++                    var settings=new ProjectDescription{ProjectName=path,Propagation=model,Prefs_SimPaused=true,
++                        Prefs_SimStepsPerClockTick=7,DeterministicSeed=1457,StarredList=new(),ChipCollections=new()};
++                    var project=new Project(settings,lib){audioState=new AudioState()};
++                    lib.CacheDirectory=null;
++                    lib.InvalidatePlans();
++                    Simulator.Model=model;
++                    var (dev,failed)=DevChipInstance.LoadFromDescriptionTest(board.host,lib);
++                    Check(!failed,"shared host load");
++                    var root=Simulator.BuildSimChip(board.host,lib);
++                    dev.SetSimChip(root);
++                    project.SetNewActiveDevChip(dev);
++                    Simulator.Prepare(root);
++                    var plan=Simulator.Plan;
++                    var data=root.GetSubChipFromID(board.ram).InternalState;
++                    var timer=root.GetSubChipFromID(board.clock);
++                    var observer=root.GetSubChipFromID(SharedBoard.Observer);
++                    var pins=dev.GetInputPins();
++                    using var published=new AutoResetEvent(false);
++                    long end=0;
++                    project.SharedPublished=time=>{ end=time; published.Set(); };
++                    int version=0;
++                    double us=1e6/Stopwatch.Frequency;
++                    try
++                    {
++                        project.StartSimulation();
++                        for(int trial=-8;trial<samples;trial++)
++                        foreach(bool edit in new[]{false,true})
++                        {
++                            long start,save,index,submit;
++                            long ordered=Simulator.OrderedChildren,executed=plan.Executed,revision=Simulator.Revision;
++                            using(project.EnterFrame())
++                            {
++                                Simulator.SharedBindTicks=Simulator.SharedOrderTicks=0;
++                                pins[0].Pin.PlayerInputState=toggle ? (uint)(edit ? 1 : 0) : 1u;
++                                pins[1].Pin.PlayerInputState=0;
++                                start=save=index=Stopwatch.GetTimestamp();
++                                if(edit)
++                                {
++                                    var leaf=board.versions[version^=1];
++                                    Saver.SaveChip(leaf,path);
++                                    save=Stopwatch.GetTimestamp();
++                                    var affected=project.AffectedPlacements(dev,leaf.Name);
++                                    lib.NotifyChipSaved(leaf);
++                                    index=Stopwatch.GetTimestamp();
++                                    Check(affected.Length==2,"shared reverse index");
++                                    project.RefreshDependencies(dev,affected);
++                                }
++                                project.RequestSharedStep();
++                                submit=Stopwatch.GetTimestamp();
++                            }
++                            Check(published.WaitOne(15000),"shared worker "+project.Diagnostic);
++                            using(project.EnterFrame())
++                            {
++                                Check(project.Diagnostic==null && dev.PublishedRevision==revision+(edit?1:0) &&
++                                    Simulator.Plan==plan && dev.SimChip==root,"shared publication "+project.Diagnostic);
++                                Check(root.GetSubChipFromID(board.ram).InternalState==data && root.GetSubChipFromID(board.clock)==timer &&
++                                    root.GetSubChipFromID(SharedBoard.Observer)==observer,"unrelated state");
++                                if(model==PropagationModel.SimpleDLS)
++                                {
++                                    uint expected=(!edit && toggle || version==1 && !ports) ? 1u : 0u;
++                                    Check(root.OutputPins[0].State==expected && root.OutputPins[1].State==expected,
++                                        $"shared value {trial} edit={edit} expected={expected} got={root.OutputPins[0].State}");
++                                }
++                                if(edit) Check(plan.RelinkedInstances==3+2*size && plan.RelinkedWires>=2*size,"missing relink");
++                                Simulator.RestoreViews();
++                                if(trial<0) continue;
++                                long worker=edit && !sync ? project.EditPreparationTicks : 0;
++                                long commit=edit && !sync ? project.EditCommitTicks : 0;
++                                long bytes=allocationCounter && edit && !sync ? project.EditWorkerBytes : -1;
++                                log.WriteLine($"{model},{size},{padding},{toggle},{ports},{trial},{edit},{(save-start)*us:F1},{(index-save)*us:F1},{(submit-index)*us:F1},{worker*us:F1},{commit*us:F1},{Simulator.SharedOrderTicks*us:F1},{Simulator.SharedBindTicks*us:F1},{project.SharedStepTicks*us:F1},{project.EditViewTicks*us:F1},{(end-start)*us:F1},{Simulator.OrderedChildren-ordered},{plan.Executed-executed},{(edit?plan.RelinkedInstances:0)},{(edit?plan.RelinkedWires:0)},{bytes},{Digest(root,1):x16},{OrderMetadata(root,1):x16},{Simulator.Pcg},{Simulator.rng.draws},{Simulator.Revision-revision}");
++                            }
++                        }
++                    }
++                    finally { project.NotifyExit(); }
++                }
++            }
++            finally
++            {
++                Simulator.ProfileShared=false;
++                Simulator.Native=native;
++                Simulator.UseTables=lut;
++                Simulator.Pack=pack;
++                Project.ActiveProject=previous;
++            }
++        }
++    }
++}
++#endif
+diff --git a/Assets/Scripts/Simulation/SharedChecks145.cs.meta b/Assets/Scripts/Simulation/SharedChecks145.cs.meta
+new file mode 100644
+index 0000000..588f798
+--- /dev/null
++++ b/Assets/Scripts/Simulation/SharedChecks145.cs.meta
+@@ -0,0 +1,2 @@
++fileFormatVersion: 2
++guid: 8ae1f2ffe3924d4b98450acdb2f2396b

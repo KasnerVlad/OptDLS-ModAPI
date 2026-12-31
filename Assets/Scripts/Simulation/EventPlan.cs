@@ -231,6 +231,12 @@ namespace DLS.Simulation
                 timerRanks=new int[code.Length];
                 order=new LocalOrder(this);
             }
+            // Limit recursion in SendShared to a bounded number of levels.
+            // Sections, rewired roots without depth information and deep
+            // hierarchies keep the general iterative executor.
+            if(snapshot && SharedOrder && StableWires && splitResolvers && conflicts.Count==0 &&
+               root.Template?.Depth<=64 && codeCount>root.SubChips.Length+2)
+                sharedSchedule=new SharedSchedule();
             for(int i=0;i<code.Length;i++)
             {
                 Op op=code[i];
@@ -243,6 +249,8 @@ namespace DLS.Simulation
                     callbackCount++;
                     if(extension.Ordered(op.Chip)) OrderedExtension=++orderedCallbacks!=0;
                 }
+                if(sharedSchedule!=null && (extension!=null || !sharedSchedule.Include(op,true)))
+                    sharedSchedule=null;
                 if(timerRanks!=null) timerRanks[i]=i;
                 if(op.Resolve!=null) op.Resolve.Resolver=i;
                 else foreach(var p in op.Read) p.Consumer=i;
@@ -406,10 +414,13 @@ namespace DLS.Simulation
             // outputs. The very first edit may itself add a second driver.
             independentDrivers=LocalDrivers && codeCount==root.SubChips.Length+2 && code[0].Boundary &&
                 root.Exit==codeCount-1 && noCallbacks && !rebuildOrder && order==null;
+            sharedSchedule=SharedOrder && StableWires && noCallbacks && !rebuildOrder && order==null &&
+                recurrent.Length==0 && codeCount>root.SubChips.Length+2 ? new SharedSchedule() : null;
             for(int i=0;i<codeCount;i++)
             {
                 var op=code[i];
                 SetRank(op,i);
+                if(sharedSchedule!=null && !sharedSchedule.Include(op)) sharedSchedule=null;
                 if(independentDrivers && !op.Boundary)
                 {
                     independentDrivers=IndependentCandidate(op);
@@ -502,6 +513,11 @@ namespace DLS.Simulation
 
         public void Tick(bool frozen=false)
         {
+            if(snapshot && sharedActive && next.Empty && !current.Full(0))
+            {
+                SharedSnapshotTick(frozen);
+                return;
+            }
             if(wireOrder==WireOrder.Rotate && !frozen && TryInputLeaf()) return;
             frozen &= noCallbacks;
             if(single!=null)

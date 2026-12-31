@@ -125,6 +125,7 @@ namespace DLS.Simulation
 #endif
             readyChildren?.ForgetEndpoints();
             driverChoices=null;
+            DropSharedSchedule();
             sparseDriverEdits=independentDrivers=false;
             inputPorts=outputPorts=null;
             fixedPeers=null;
@@ -263,6 +264,7 @@ namespace DLS.Simulation
         // scope. Peer inputs constrain the public order only in their parent.
         bool VerifyNestedOrder()
         {
+            DropSharedSchedule();
             canCheckWires=false;
             if(order!=null || single!=null || recurrent.Length!=0 || !noCallbacks) return false;
 #if SIM_TEST || UNITY_EDITOR
@@ -465,6 +467,7 @@ namespace DLS.Simulation
 
         internal bool TryStableWireTick()
         {
+            if(sharedPending && TrySharedStep()) return true;
             if(pendingEdit==StableEdit.None || !StableWires) return false;
             // A port alone cannot make an ineligible program eligible.
             // Keep the previous batch choice, including any deferred bind.

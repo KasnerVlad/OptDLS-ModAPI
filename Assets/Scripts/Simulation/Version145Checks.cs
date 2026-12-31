@@ -5428,6 +5428,7 @@ namespace DLS.Simulation
                 VerifySections145(true);
                 VerifyOrderedStorage145();
                 VerifyLocalDrivers145();
+                VerifyShared145();
                 VerifyPorts145();
                 VerifyOrderedTimers145();
                 VerifyEditGroups145();

@@ -1,0 +1,10 @@
+enabled RELEASE_PATH SimpleDLS tick=3 local=False output=0
+enabled RELEASE_PATH SimpleDLS tick=7 local=True output=1
+enabled RELEASE_PATH Snapshot tick=3 local=False output=0
+enabled RELEASE_PATH Snapshot tick=7 local=True output=1
+enabled RELEASE_PATH_OK
+ordered RELEASE_PATH SimpleDLS tick=3 local=False output=0
+ordered RELEASE_PATH SimpleDLS tick=7 local=False output=1
+ordered RELEASE_PATH Snapshot tick=3 local=False output=0
+ordered RELEASE_PATH Snapshot tick=7 local=False output=1
+ordered RELEASE_PATH_OK

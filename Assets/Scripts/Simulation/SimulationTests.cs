@@ -85,6 +85,24 @@ namespace DLS.Simulation
                 Debug.Log("SIM_TEST_OK");
                 return;
             }
+            if(args.Contains("-sharedOpen145"))
+            {
+                SharedOpening();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-verifyShared145"))
+            {
+                VerifyShared145();
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
+            if(args.Contains("-sharedBench145"))
+            {
+                SharedBench145(args);
+                Debug.Log("SIM_TEST_OK");
+                return;
+            }
             if(args.Contains("-driverBench145"))
             {
                 DriverBench145(args.Contains("-profileDrivers"));
